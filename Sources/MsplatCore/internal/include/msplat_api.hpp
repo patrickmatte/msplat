@@ -29,6 +29,20 @@ struct Config {
     float splitScreenSize = 0.05f;
     bool keepCrs = false;
     float downscaleFactor = 1.0f;
+    int maxGaussians = 0;  // 0 = no limit
+    float subjectCenter[3] = {0, 0, 0};   // object mode sphere, dataset world frame
+    float subjectRadius = 0;              // 0 = off
+    float subjectInsideScale = 1;
+    float subjectOutsideScale = 1;        // <= 0: no densification outside
+    float subjectOutsideSeedKeep = 1;     // fraction of starting points kept outside
+    bool refinePoses = false;             // adjust each training camera's pose while training
+    float poseLearningRate = 0.0005f;     // radians / scene units per update (Adam)
+    int poseStartStep = 500;              // pose updates begin once the splats are roughly in place
+    bool randomBackground = false;        // train against a random background colour each step
+    float opacityReg = 0;                 // total L1 pull on opacities; 0 = off (0.01-0.03 trims splats)
+    float maxAnisotropy = 0;              // longest axis over the middle one a splat may have; 0 = no limit
+    float maxSplatSize = 0;               // longest axis of a splat in the scene's own units (metres for a capture); 0 = no limit
+    int stopSplitAt = 0;                  // splitting, cloning and pruning rounds end at this step; 0 = half the iterations
     float bgColor[3] = {0.6130f, 0.0101f, 0.3984f};  // magenta — high contrast for debugging
 };
 
@@ -78,8 +92,12 @@ struct PixelBuffer {
 
 class Dataset {
 public:
+    /// `maxViews` > 0 keeps an evenly spaced subset of that many training views.
+    /// `streamImages` keeps no pixels in memory: each step decodes its photo from disk at the training size (with
+    /// the next one prepared on another thread). Loading is instant and memory no longer grows with the number
+    /// of views, so large images train on a phone; it costs some CPU per step.
     Dataset(const std::string& path, float downscaleFactor,
-            bool evalMode, int testEvery);
+            bool evalMode, int testEvery, int maxViews = 0, bool streamImages = false);
     ~Dataset();
 
     Dataset(const Dataset&) = delete;
@@ -90,6 +108,8 @@ public:
     int numTrain() const;
     int numTest() const;
     void cameraPose(int index, float camToWorld[16]) const;
+    /// The image file of a training camera, to look up per-view data such as subject masks.
+    std::string trainImagePath(int index) const;
 
     // Opaque handle for Trainer
     void* _handle() const;
@@ -119,6 +139,12 @@ public:
 
     /// Evaluate on held-out test cameras.
     EvalMetrics evaluate();
+    /// Saves / restores the (refined) camera poses of the training views, next to a checkpoint: a resumed run
+    /// must start from the poses the splats were fitted to. Load fails when the view count differs.
+    bool savePoses(const std::string& path) const;
+    bool loadPoses(const std::string& path);
+    /// Like `evaluate`, after `steps` pose-only updates of each held-out camera. Disturbs the optimiser state.
+    EvalMetrics evaluateAligned(int steps, float learningRate);
 
     /// Render a camera view. Caller owns the returned PixelBuffer.
     PixelBuffer render(int cameraIndex, bool useTest);
@@ -135,6 +161,12 @@ public:
 
     /// Export scene to PLY format.
     void exportPly(const std::string& path);
+
+    /// Export the scene to PLY without the splats whose centre falls outside the subject masks in too
+    /// many views, so a scan of an object comes out without its surroundings. `maskFolder` holds
+    /// `<image name>.png` per training view (255 = subject). Returns the number of splats written,
+    /// or -1 when too few masks could be read.
+    int exportPlyInsideMasks(const std::string& path, const std::string& maskFolder, float maxOutsideShare);
 
     /// Export scene to .splat format.
     void exportSplat(const std::string& path);

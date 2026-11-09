@@ -54,6 +54,122 @@ Image imreadRGB(const std::string &path) {
     return img;
 }
 
+static CGImageSourceRef openImageSource(const std::string &path) {
+    CFStringRef cfPath = CFStringCreateWithCString(nullptr, path.c_str(), kCFStringEncodingUTF8);
+    CFURLRef url = CFURLCreateWithFileSystemPath(nullptr, cfPath, kCFURLPOSIXPathStyle, false);
+    CFRelease(cfPath);
+    CGImageSourceRef source = CGImageSourceCreateWithURL(url, nullptr);
+    CFRelease(url);
+    return source;
+}
+
+bool imageFileSize(const std::string &path, int &width, int &height) {
+    CGImageSourceRef source = openImageSource(path);
+    if (!source) return false;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr);
+    CFRelease(source);
+    if (!props) return false;
+    int w = 0, h = 0;
+    if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth)) CFNumberGetValue(n, kCFNumberIntType, &w);
+    if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight)) CFNumberGetValue(n, kCFNumberIntType, &h);
+    CFRelease(props);
+    width = w; height = h;
+    return w > 0 && h > 0;
+}
+
+bool imreadRGB8(const std::string &path, int dstW, int dstH, std::vector<uint8_t> &out) {
+    CGImageSourceRef source = openImageSource(path);
+    if (!source) return false;
+
+    int fullW = 0, fullH = 0;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr);
+    if (props) {
+        if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth)) CFNumberGetValue(n, kCFNumberIntType, &fullW);
+        if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight)) CFNumberGetValue(n, kCFNumberIntType, &fullH);
+        CFRelease(props);
+    }
+
+    // Unrotated pixels, like the full-size loader above. For a reduction of 2x or more let ImageIO scale while
+    // it decodes; otherwise decode at full size and resample once below.
+    CGImageRef image = nullptr;
+    const int longDst = std::max(dstW, dstH);
+    if (std::max(fullW, fullH) >= 2 * longDst) {
+        int maxPixels = longDst;
+        CFNumberRef maxSize = CFNumberCreate(nullptr, kCFNumberIntType, &maxPixels);
+        const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize,
+                              kCGImageSourceCreateThumbnailWithTransform};
+        const void *values[] = {kCFBooleanTrue, maxSize, kCFBooleanFalse};
+        CFDictionaryRef options = CFDictionaryCreate(nullptr, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+        CFRelease(options);
+        CFRelease(maxSize);
+    }
+    if (!image) image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+    CFRelease(source);
+    if (!image) return false;
+
+    std::vector<uint8_t> rgba((size_t)dstW * dstH * 4);
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), dstW, dstH, 8, dstW * 4, colorSpace,
+                                             kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault);
+    CGColorSpaceRelease(colorSpace);
+    if (!ctx) { CGImageRelease(image); return false; }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, dstW, dstH), image);
+    CGContextRelease(ctx);
+    CGImageRelease(image);
+
+    out.resize((size_t)dstW * dstH * 3);
+    const uint8_t *src = rgba.data();
+    uint8_t *dst = out.data();
+    for (size_t i = 0, n = (size_t)dstW * dstH; i < n; i++) {
+        dst[i * 3 + 0] = src[i * 4 + 0];
+        dst[i * 3 + 1] = src[i * 4 + 1];
+        dst[i * 3 + 2] = src[i * 4 + 2];
+    }
+    return true;
+}
+
+bool imreadGray8(const std::string &path, int dstW, int dstH, std::vector<uint8_t> &out) {
+    CGImageSourceRef source = openImageSource(path);
+    if (!source) return false;
+    int fullW = 0, fullH = 0;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr);
+    if (props) {
+        if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth)) CFNumberGetValue(n, kCFNumberIntType, &fullW);
+        if (auto n = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight)) CFNumberGetValue(n, kCFNumberIntType, &fullH);
+        CFRelease(props);
+    }
+    CGImageRef image = nullptr;
+    const int longDst = std::max(dstW, dstH);
+    if (std::max(fullW, fullH) >= 2 * longDst) {
+        int maxPixels = longDst;
+        CFNumberRef maxSize = CFNumberCreate(nullptr, kCFNumberIntType, &maxPixels);
+        const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceThumbnailMaxPixelSize,
+                              kCGImageSourceCreateThumbnailWithTransform};
+        const void *values[] = {kCFBooleanTrue, maxSize, kCFBooleanFalse};
+        CFDictionaryRef options = CFDictionaryCreate(nullptr, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+                                                     &kCFTypeDictionaryValueCallBacks);
+        image = CGImageSourceCreateThumbnailAtIndex(source, 0, options);
+        CFRelease(options);
+        CFRelease(maxSize);
+    }
+    if (!image) image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+    CFRelease(source);
+    if (!image) return false;
+    out.assign((size_t)dstW * dstH, 0);
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceGray();
+    CGContextRef ctx = CGBitmapContextCreate(out.data(), dstW, dstH, 8, dstW, colorSpace, kCGImageAlphaNone);
+    CGColorSpaceRelease(colorSpace);
+    if (!ctx) { CGImageRelease(image); return false; }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, dstW, dstH), image);
+    CGContextRelease(ctx);
+    CGImageRelease(image);
+    return true;
+}
+
 // ── Image writing (CoreGraphics PNG) ─────────────────────────────────────────
 
 void imwriteRGB(const std::string &path, const Image &img) {

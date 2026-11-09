@@ -17,6 +17,18 @@
 // GPU profiling infrastructure.
 // PROFILE_GPU=1: per-CB total GPU time via completion handlers.
 // PROFILE_STAGES=1: per-stage GPU time via Metal timestamp counters + separate encoders.
+// Weight of the opacity L1 regulariser, per splat (set by the trainer each step).
+// Where in the background buffer the colour for this step is (the trainer keeps a ring of them, so a step
+// still waiting on the GPU keeps its own colour).
+static size_t g_background_offset = 0;
+// Camera pose gradient: when on, the train step also sums the splats' gradients into a per-threadgroup
+// buffer (read back with msplat_read_pose_gradient).
+static bool g_pose_gradient_on = false;
+static float g_pose_pivot[4] = {0, 0, 0, 0};
+static MTensor g_pose_partial;
+static uint32_t g_pose_groups = 0;
+static float g_opacity_reg = 0;
+
 static bool g_gpu_timing_enabled = false;
 static bool g_gpu_timing_checked = false;
 static std::mutex g_gpu_timing_mutex;
@@ -149,6 +161,7 @@ struct MetalContext {
     id<MTLComputePipelineState> ssim_v_fwd_kernel_cpso;
     id<MTLComputePipelineState> ssim_fused_v_fwd_h_bwd_kernel_cpso;
     id<MTLComputePipelineState> ssim_v_bwd_kernel_cpso;
+    id<MTLComputePipelineState> pose_grad_reduce_kernel_cpso;
     // Backward pipeline kernels
     id<MTLComputePipelineState> project_and_sh_backward_kernel_cpso;
     id<MTLComputePipelineState> fused_adam_kernel_cpso;
@@ -252,6 +265,7 @@ MetalContext* init_msplat_metal_context() {
     ctx->ssim_v_fwd_kernel_cpso                   = load(@"ssim_v_fwd_kernel");
     ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso       = load(@"ssim_fused_v_fwd_h_bwd_kernel");
     ctx->ssim_v_bwd_kernel_cpso                   = load(@"ssim_v_bwd_kernel");
+    ctx->pose_grad_reduce_kernel_cpso             = load(@"pose_grad_reduce_kernel");
     // Backward pipeline
     ctx->project_and_sh_backward_kernel_cpso      = load(@"project_and_sh_backward_kernel");
     ctx->fused_adam_kernel_cpso                    = load(@"fused_adam_kernel");
@@ -349,6 +363,11 @@ struct FusedTensorCache {
     int fwd_num_points = 0, img_height = 0, img_width = 0, num_tiles = 0;
     int64_t capacity = 0;
     int bwd_num_points = 0, features_rest_bases = 0;
+    // The per-splat buffers are made 12% larger than the count needs and kept while the count changes within that room.
+    // Reallocating all of them at every densification round (100 steps) made the phone's footprint creep up by about
+    // 28 MB a round (350 MB over a 7K run) even though the old buffers were released; the kernels take the count as an
+    // argument, so a larger buffer does no harm.
+    int fwd_allocated = 0, bwd_allocated = 0;
 
     // Forward intermediates
     MTensor xys, depths, radii_out, conics, num_tiles_hit, colors, aabb;
@@ -386,14 +405,18 @@ struct FusedTensorCache {
                         id<MTLDevice> dev) {
         if (np != fwd_num_points) {
             fwd_num_points = np;
-            xys = mtensor_empty(dev, {np, 2}, DType::Float32);
-            depths = mtensor_empty(dev, {np}, DType::Float32);
-            radii_out = mtensor_empty(dev, {np}, DType::Int32);
-            conics = mtensor_empty(dev, {np, 3}, DType::Float32);
-            num_tiles_hit = mtensor_empty(dev, {np}, DType::Int32);
-            colors = mtensor_empty(dev, {np, 3}, DType::Float32);
-            aabb = mtensor_empty(dev, {np, 2}, DType::Float32);
-            block_totals = mtensor_empty(dev, {(np + 1023) / 1024}, DType::Int32);
+            if (np > fwd_allocated) {
+                const int64_t n = np + np / 8;
+                fwd_allocated = (int)n;
+                xys = mtensor_empty(dev, {n, 2}, DType::Float32);
+                depths = mtensor_empty(dev, {n}, DType::Float32);
+                radii_out = mtensor_empty(dev, {n}, DType::Int32);
+                conics = mtensor_empty(dev, {n, 3}, DType::Float32);
+                num_tiles_hit = mtensor_empty(dev, {n}, DType::Int32);
+                colors = mtensor_empty(dev, {n, 3}, DType::Float32);
+                aabb = mtensor_empty(dev, {n, 2}, DType::Float32);
+                block_totals = mtensor_empty(dev, {(n + 1023) / 1024}, DType::Int32);
+            }
         }
         if (cap != capacity) {
             capacity = cap;
@@ -439,19 +462,21 @@ struct FusedTensorCache {
     }
 
     void ensure_backward(int np, int frb, id<MTLDevice> dev) {
-        if (np != bwd_num_points || frb != features_rest_bases || !v_xy.defined()) {
-            bwd_num_points = np;
+        bwd_num_points = np;
+        if (np > bwd_allocated || frb != features_rest_bases || !v_xy.defined()) {
+            const int64_t n = np + np / 8;
+            bwd_allocated = (int)n;
             features_rest_bases = frb;
-            v_xy = mtensor_empty(dev, {np, 2}, DType::Float32);
-            v_conic = mtensor_empty(dev, {np, 3}, DType::Float32);
-            v_colors_rast = mtensor_empty(dev, {np, 3}, DType::Float32);
-            v_opacity = mtensor_empty(dev, {np, 1}, DType::Float32);
-            v_depth = mtensor_empty(dev, {np}, DType::Float32);
-            v_mean3d = mtensor_empty(dev, {np, 3}, DType::Float32);
-            v_scale = mtensor_empty(dev, {np, 3}, DType::Float32);
-            v_quat = mtensor_empty(dev, {np, 4}, DType::Float32);
-            v_features_dc = mtensor_empty(dev, {np, 3}, DType::Float32);
-            v_features_rest = mtensor_empty(dev, {(int64_t)np, (int64_t)frb, 3}, DType::Float32);
+            v_xy = mtensor_empty(dev, {n, 2}, DType::Float32);
+            v_conic = mtensor_empty(dev, {n, 3}, DType::Float32);
+            v_colors_rast = mtensor_empty(dev, {n, 3}, DType::Float32);
+            v_opacity = mtensor_empty(dev, {n, 1}, DType::Float32);
+            v_depth = mtensor_empty(dev, {n}, DType::Float32);
+            v_mean3d = mtensor_empty(dev, {n, 3}, DType::Float32);
+            v_scale = mtensor_empty(dev, {n, 3}, DType::Float32);
+            v_quat = mtensor_empty(dev, {n, 4}, DType::Float32);
+            v_features_dc = mtensor_empty(dev, {n, 3}, DType::Float32);
+            v_features_rest = mtensor_empty(dev, {n, (int64_t)frb, 3}, DType::Float32);
         }
     }
 };
@@ -491,8 +516,11 @@ static void forward_pipeline(
         ctx->syncCB();
         int32_t flag_val = *g_tcache.overflow_flag.data<int32_t>();
         if (flag_val > 0) {
-            fprintf(stderr, "WARNING: tile intersection capacity exceeded. "
-                    "Some gaussians were safely dropped from the render.\n");
+            // Mostly in the early low-resolution stages, where each tile covers much of the scene. On a 501-view
+            // room at full size about 3 of 2700 tiles overflowed, and doubling the limit changed held-out PSNR by
+            // 0.02 dB, so it is reported once as information.
+            fprintf(stderr, "[tiles] some image tiles are covered by more than 2048 splats; the extras are left out "
+                    "of those tiles (expected while training at low resolution)\n");
             overflow_warned = true;
         }
     }
@@ -531,7 +559,7 @@ static void forward_pipeline(
         (uint32_t)tile_bounds_x, (uint32_t)tile_bounds_y,
         (uint32_t)std::get<2>(tile_bounds), 0xDEAD
     });
-    auto cam_pos_arr = std::make_shared<std::array<float, 3>>(std::array<float, 3>{cam_pos[0], cam_pos[1], cam_pos[2]});
+    auto cam_pos_arr = std::make_shared<std::array<float, 4>>(std::array<float, 4>{cam_pos[0], cam_pos[1], cam_pos[2], 0.0f});
     uint32_t num_points_u32 = (uint32_t)num_points;
     uint32_t capacity_u32 = (uint32_t)capacity;
     uint32_t prefix_N = (uint32_t)num_points;
@@ -633,7 +661,7 @@ static void forward_pipeline(
         ENC_SCALAR(enc, channels, 2); ENC_BUF(enc, tile_bins, 3);
         ENC_BUF(enc, packed_xy_opac, 4); ENC_BUF(enc, packed_conic, 5); ENC_BUF(enc, packed_rgb, 6);
         ENC_BUF(enc, final_Ts, 7); ENC_BUF(enc, final_idx, 8); ENC_BUF(enc, out_img, 9);
-        ENC_BUF(enc, background, 10);
+        [enc setBuffer:background.buffer() offset:g_background_offset atIndex:10];
         [enc setBytes:block_size_dim2->data() length:sizeof(*block_size_dim2) atIndex:11];
         [enc dispatchThreadgroups:num_tg threadsPerThreadgroup:tg_size];
     };
@@ -663,7 +691,7 @@ static void forward_pipeline(
         ENC_SCALAR(enc, num_pix, 0); ENC_SCALAR(enc, K_max, 1);
         ENC_BUF(enc, g_tcache.chunk_T, 2); ENC_BUF(enc, g_tcache.chunk_C, 3); ENC_BUF(enc, g_tcache.chunk_final_idx, 4);
         ENC_BUF(enc, final_Ts, 5); ENC_BUF(enc, final_idx, 6); ENC_BUF(enc, out_img, 7);
-        ENC_BUF(enc, background, 8);
+        [enc setBuffer:background.buffer() offset:g_background_offset atIndex:8];
         [enc setBytes:img_sz_2->data() length:sizeof(*img_sz_2) atIndex:9];
         [enc dispatchThreads:MTLSizeMake(img_width, img_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     };
@@ -811,8 +839,11 @@ std::tuple<MTensor, float> msplat_train_step(
         ctx->syncCB();
         int32_t flag_val = *g_tcache.overflow_flag.data<int32_t>();
         if (flag_val > 0) {
-            fprintf(stderr, "WARNING: tile intersection capacity exceeded. "
-                    "Some gaussians were safely dropped from the render.\n");
+            // Mostly in the early low-resolution stages, where each tile covers much of the scene. On a 501-view
+            // room at full size about 3 of 2700 tiles overflowed, and doubling the limit changed held-out PSNR by
+            // 0.02 dB, so it is reported once as information.
+            fprintf(stderr, "[tiles] some image tiles are covered by more than 2048 splats; the extras are left out "
+                    "of those tiles (expected while training at low resolution)\n");
             overflow_warned = true;
         }
     }
@@ -868,7 +899,7 @@ std::tuple<MTensor, float> msplat_train_step(
         (uint32_t)tile_bounds_x, (uint32_t)tile_bounds_y,
         (uint32_t)std::get<2>(tile_bounds), 0xDEAD
     });
-    auto cam_pos_arr = std::make_shared<std::array<float, 3>>(std::array<float, 3>{cam_pos[0], cam_pos[1], cam_pos[2]});
+    auto cam_pos_arr = std::make_shared<std::array<float, 4>>(std::array<float, 4>{cam_pos[0], cam_pos[1], cam_pos[2], 0.0f});
     uint32_t num_points_u32 = (uint32_t)num_points;
     uint32_t capacity_u32 = (uint32_t)capacity;
     uint32_t prefix_N = (uint32_t)num_points;
@@ -978,7 +1009,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_SCALAR(enc, channels, 2); ENC_BUF(enc, tile_bins, 3);
             ENC_BUF(enc, packed_xy_opac, 4); ENC_BUF(enc, packed_conic, 5); ENC_BUF(enc, packed_rgb, 6);
             ENC_BUF(enc, final_Ts, 7); ENC_BUF(enc, final_idx, 8); ENC_BUF(enc, out_img, 9);
-            ENC_BUF(enc, background, 10);
+            [enc setBuffer:background.buffer() offset:g_background_offset atIndex:10];
             [enc setBytes:block_size_dim2->data() length:sizeof(*block_size_dim2) atIndex:11];
             [enc dispatchThreadgroups:num_tg threadsPerThreadgroup:MTLSizeMake(RAST_BLOCK_X, RAST_BLOCK_Y, 1)];
         } else {
@@ -1002,7 +1033,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_SCALAR(enc, num_pix, 0); ENC_SCALAR(enc, K_max, 1);
             ENC_BUF(enc, g_tcache.chunk_T, 2); ENC_BUF(enc, g_tcache.chunk_C, 3); ENC_BUF(enc, g_tcache.chunk_final_idx, 4);
             ENC_BUF(enc, final_Ts, 5); ENC_BUF(enc, final_idx, 6); ENC_BUF(enc, out_img, 7);
-            ENC_BUF(enc, background, 8);
+            [enc setBuffer:background.buffer() offset:g_background_offset atIndex:8];
             [enc setBytes:img_sz_2->data() length:sizeof(*img_sz_2) atIndex:9];
             [enc dispatchThreads:MTLSizeMake(img_width, img_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         }
@@ -1049,7 +1080,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, gaussian_ids, 2); ENC_BUF(enc, tile_bins, 3);
             ENC_BUF(enc, packed_xy_opac, 4); ENC_BUF(enc, packed_conic, 5);
             ENC_BUF(enc, packed_rgb, 6);
-            ENC_BUF(enc, background, 7); ENC_BUF(enc, final_Ts, 8);
+            [enc setBuffer:background.buffer() offset:g_background_offset atIndex:7]; ENC_BUF(enc, final_Ts, 8);
             ENC_BUF(enc, final_idx, 9); ENC_BUF(enc, v_rendered, 10);
             ENC_BUF(enc, v_xy, 11); ENC_BUF(enc, v_conic, 12);
             ENC_BUF(enc, v_colors_rast, 13); ENC_BUF(enc, v_opacity, 14);
@@ -1076,7 +1107,7 @@ std::tuple<MTensor, float> msplat_train_step(
             ENC_BUF(enc, gaussian_ids, 2); ENC_BUF(enc, tile_bins, 3);
             ENC_BUF(enc, packed_xy_opac, 4); ENC_BUF(enc, packed_conic, 5);
             ENC_BUF(enc, packed_rgb, 6);
-            ENC_BUF(enc, background, 7); ENC_BUF(enc, final_Ts, 8);
+            [enc setBuffer:background.buffer() offset:g_background_offset atIndex:7]; ENC_BUF(enc, final_Ts, 8);
             ENC_BUF(enc, g_tcache.chunk_final_idx, 9);
             ENC_BUF(enc, g_tcache.prefix_T, 10); ENC_BUF(enc, g_tcache.chunk_T, 11);
             ENC_BUF(enc, g_tcache.after_C, 12);
@@ -1128,6 +1159,20 @@ std::tuple<MTensor, float> msplat_train_step(
         [enc setBuffer:adam_exp_avg_sq[4].buffer() offset:0 atIndex:26]; // rest exp_avg_sq
         [enc setBytes:sh_adam_hp.get() length:sizeof(SHAdamParams) atIndex:27];
         [enc dispatchThreads:MTLSizeMake(num_points, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        if (g_pose_gradient_on) {
+            const uint32_t groups = ((uint32_t)num_points + 255) / 256;
+            if (!g_pose_partial.defined() || g_pose_partial.numel() < (int64_t)groups * 8)
+                g_pose_partial = mtensor_empty(ctx->device, {(int64_t)groups * 8 + 8192}, DType::Float32);
+            g_pose_groups = groups;
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:ctx->pose_grad_reduce_kernel_cpso];
+            ENC_SCALAR(enc, num_points, 0);
+            ENC_BUF(enc, means3d, 1); ENC_BUF(enc, v_mean3d, 2);
+            ENC_BUF(enc, quats, 3); ENC_BUF(enc, v_quat, 4);
+            [enc setBytes:g_pose_pivot length:sizeof(g_pose_pivot) atIndex:5];
+            ENC_BUF(enc, g_pose_partial, 6);
+            [enc dispatchThreads:MTLSizeMake(groups * 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         // Adam for remaining groups (skip 3=featuresDc, 4=featuresRest — fused above)
         if (num_adam_groups > 0) {
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -1147,6 +1192,8 @@ std::tuple<MTensor, float> msplat_train_step(
                 ENC_SCALAR(enc, adam_bc2_sqrts[g], 7);
                 ENC_SCALAR(enc, adam_eps, 8);
                 ENC_SCALAR(enc, n, 9);
+                float reg = (g == 5) ? g_opacity_reg : 0.0f;
+                ENC_SCALAR(enc, reg, 10);
                 [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(atpg, 1, 1)];
             }
         }
@@ -1348,6 +1395,108 @@ std::tuple<MTensor, float> msplat_train_step(
 // Entire classify → grow → cull → compact pipeline in one compute encoder.
 // Returns new num_active after densification.
 // ============================================================================
+// Subject region for densification (normalized frame): centre xyz + radius, and the gradient-threshold
+// multipliers inside and outside it. Radius <= 0 turns the region off.
+static float g_subject_region[4] = {0, 0, 0, 0};
+static float g_subject_scales[2] = {1, 1};
+
+void msplat_set_background_offset(size_t bytes) {
+    g_background_offset = bytes;
+}
+
+void msplat_request_pose_gradient(bool on, const float pivot[3]) {
+    g_pose_gradient_on = on;
+    if (on) { g_pose_pivot[0] = pivot[0]; g_pose_pivot[1] = pivot[1]; g_pose_pivot[2] = pivot[2]; }
+}
+
+bool msplat_read_pose_gradient(float out[6]) {
+    if (g_pose_groups == 0 || !g_pose_partial.defined()) return false;
+    get_global_context()->syncCB();
+    const float* p = g_pose_partial.data<float>();
+    double sum[6] = {0, 0, 0, 0, 0, 0};
+    for (uint32_t t = 0; t < g_pose_groups; t++)
+        for (int k = 0; k < 6; k++) sum[k] += p[t * 8 + k];
+    for (int k = 0; k < 6; k++) out[k] = (float)sum[k];
+    g_pose_groups = 0;
+    return true;
+}
+
+void msplat_set_opacity_reg(float perSplatWeight) {
+    g_opacity_reg = perSplatWeight;
+}
+
+void msplat_set_subject_region(const float centre[3], float radius, float insideScale, float outsideScale) {
+    g_subject_region[0] = centre[0]; g_subject_region[1] = centre[1]; g_subject_region[2] = centre[2];
+    g_subject_region[3] = radius;
+    g_subject_scales[0] = insideScale; g_subject_scales[1] = outsideScale;
+}
+
+// Runs the classification and the two prefix sums of msplat_densify and returns the population before culling
+// (N + 2 * splits + dups), plus the number of splits. The caller grows its buffers to that size, then calls
+// msplat_densify with it.
+int msplat_densify_count(
+    int N,
+    float grad_thresh, float size_thresh, float screen_thresh, int check_screen,
+    MTensor &xys_grad_norm, MTensor &vis_counts, MTensor &max_2d_size,
+    float half_max_dim,
+    MTensor &means_buf, MTensor &scales_buf,
+    MTensor &split_flag, MTensor &dup_flag,
+    MTensor &split_prefix, MTensor &dup_prefix,
+    MTensor &block_totals,
+    int* out_splits
+) {
+    MetalContext* ctx = get_global_context();
+    uint32_t N_u32 = (uint32_t)N;
+    uint32_t K = (uint32_t)((N + 1023) / 1024);
+    int check_screen_int = check_screen;
+    id<MTLCommandBuffer> command_buffer = ctx->getCommandBuffer();
+
+    dispatch_sync(ctx->d_queue, ^(){
+        id<MTLComputeCommandEncoder> enc = [command_buffer computeCommandEncoder];
+        {
+            NSUInteger tpg = MIN(ctx->densify_classify_kernel_cpso.maxTotalThreadsPerThreadgroup, (NSUInteger)N);
+            [enc setComputePipelineState:ctx->densify_classify_kernel_cpso];
+            ENC_SCALAR(enc, N_u32, 0);
+            ENC_BUF(enc, xys_grad_norm, 1);
+            ENC_BUF(enc, vis_counts, 2);
+            ENC_BUF(enc, scales_buf, 3);
+            ENC_BUF(enc, max_2d_size, 4);
+            ENC_SCALAR(enc, half_max_dim, 5);
+            ENC_SCALAR(enc, grad_thresh, 6);
+            ENC_SCALAR(enc, size_thresh, 7);
+            ENC_SCALAR(enc, screen_thresh, 8);
+            ENC_SCALAR(enc, check_screen_int, 9);
+            ENC_BUF(enc, split_flag, 10);
+            ENC_BUF(enc, dup_flag, 11);
+            ENC_BUF(enc, means_buf, 12);
+            [enc setBytes:g_subject_region length:sizeof(g_subject_region) atIndex:13];
+            [enc setBytes:g_subject_scales length:sizeof(g_subject_scales) atIndex:14];
+            [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+        }
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        MTensor* flags[2] = {&split_flag, &dup_flag};
+        MTensor* prefixes[2] = {&split_prefix, &dup_prefix};
+        for (int i = 0; i < 2; i++) {
+            [enc setComputePipelineState:ctx->block_reduce_kernel_cpso];
+            ENC_SCALAR(enc, N_u32, 0); ENC_BUF(enc, (*flags[i]), 1);
+            ENC_BUF(enc, block_totals, 2);
+            [enc dispatchThreadgroups:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:ctx->block_scan_propagate_kernel_cpso];
+            ENC_SCALAR(enc, N_u32, 0); ENC_BUF(enc, (*flags[i]), 1);
+            ENC_BUF(enc, (*prefixes[i]), 2); ENC_BUF(enc, block_totals, 3);
+            [enc dispatchThreadgroups:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [enc endEncoding];
+    });
+    ctx->syncCB();
+    const int splits = N > 0 ? split_prefix.data<int32_t>()[N - 1] : 0;
+    const int dups = N > 0 ? dup_prefix.data<int32_t>()[N - 1] : 0;
+    if (out_splits) *out_splits = splits;
+    return N + 2 * splits + dups;
+}
+
 int msplat_densify(
     int N, int buf_capacity,
     float grad_thresh, float size_thresh, float screen_thresh, int check_screen,
@@ -1362,13 +1511,16 @@ int msplat_densify(
     MTensor &split_prefix, MTensor &dup_prefix,
     MTensor &keep_flag, MTensor &keep_prefix,
     MTensor &block_totals, MTensor &compact_scratch,
-    MTensor &random_samples
+    MTensor &random_samples,
+    int pre_cull_count
 ) {
     MetalContext* ctx = get_global_context();
 
-    // Worst case: each of N gaussians splits (2 children) + dups (1 copy) = 3N
-    int worst_case = 3 * N;
-    assert(worst_case <= buf_capacity && "gpu_densify: 3*N exceeds buf_capacity");
+    // The population before culling is N + 2 * splits + dups. Callers that counted it (msplat_densify_count)
+    // pass it, so the buffers only need that many slots; otherwise assume the worst case, every gaussian
+    // splitting (2 children) plus a duplicate: 3N.
+    int worst_case = pre_cull_count > 0 ? pre_cull_count : 3 * N;
+    assert(worst_case <= buf_capacity && "gpu_densify: the grown population exceeds buf_capacity");
 
     float log_size_fac = std::log(1.6f);
 
@@ -1419,6 +1571,9 @@ int msplat_densify(
             ENC_SCALAR(enc, check_screen_int, 9);
             ENC_BUF(enc, split_flag, 10);
             ENC_BUF(enc, dup_flag, 11);
+            ENC_BUF(enc, means_buf, 12);
+            [enc setBytes:g_subject_region length:sizeof(g_subject_region) atIndex:13];
+            [enc setBytes:g_subject_scales length:sizeof(g_subject_scales) atIndex:14];
             [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

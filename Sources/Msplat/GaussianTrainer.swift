@@ -35,6 +35,25 @@ public class GaussianTrainer {
         EvalMetrics(from: msplat_trainer_evaluate(handle))
     }
 
+    /// Evaluate on held-out views after a few pose-only updates of each one. Use it when the training cameras
+    /// were refined (`TrainingConfig.refinePoses`): the held-out poses are still ARKit's. It disturbs the
+    /// optimiser state, so call it after the checkpoint is saved.
+    public func evaluateAligned(steps: Int = 30, learningRate: Float = 0.003) -> EvalMetrics {
+        EvalMetrics(from: msplat_trainer_evaluate_aligned(handle, Int32(steps), learningRate))
+    }
+
+    /// Saves the (refined) training camera poses; pair it with a checkpoint.
+    @discardableResult
+    public func savePoses(to path: String) -> Bool {
+        msplat_trainer_save_poses(handle, path)
+    }
+
+    /// Restores poses saved by `savePoses`. False when the file is missing or was made for another set of views.
+    @discardableResult
+    public func loadPoses(from path: String) -> Bool {
+        msplat_trainer_load_poses(handle, path)
+    }
+
     /// Render a camera view as RGB float32 pixel data.
     public func render(cameraIndex: Int, useTest: Bool = false) -> PixelData {
         let buf = msplat_trainer_render(handle, Int32(cameraIndex), useTest)
@@ -75,6 +94,14 @@ public class GaussianTrainer {
     /// Export scene as PLY.
     public func exportPly(to path: String) {
         msplat_trainer_export_ply(handle, path)
+    }
+
+    /// Writes the PLY without the splats that fall outside the subject masks in too many views.
+    /// `maskFolder` holds `<image name>.png` per training view (white = subject). Returns the number
+    /// of splats written, or nil when too few masks were readable (nothing is written then).
+    public func exportPly(to path: String, insideMasksOf maskFolder: String, maxOutsideShare: Float = 0.18) -> Int? {
+        let kept = msplat_trainer_export_ply_inside_masks(handle, path, maskFolder, maxOutsideShare)
+        return kept > 0 ? Int(kept) : nil
     }
 
     /// Export scene as .splat.

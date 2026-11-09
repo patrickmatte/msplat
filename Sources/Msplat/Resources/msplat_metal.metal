@@ -1663,6 +1663,57 @@ kernel void accumulate_grad_stats_kernel(
     max_2d_size[idx] = max(max_2d_size[idx], r);
 }
 
+// ===== Camera pose gradient =====
+// Moving the camera by D^-1 is the same as moving the whole scene by D, so the gradient of the loss with
+// respect to the camera pose is a sum over the splats of what they already receive: for a shift of the
+// scene, the sum of the position gradients; for a rotation of the scene about the camera centre, the
+// position gradients' moment about it plus the effect of rotating each splat's orientation.
+// Output: per threadgroup [shift x y z, rotation x y z] (8 floats, the last two unused).
+kernel void pose_grad_reduce_kernel(
+    constant int& num_points [[buffer(0)]],
+    device const float* means3d [[buffer(1)]],
+    device const float* v_mean3d [[buffer(2)]],
+    device const float* quats [[buffer(3)]],
+    device const float* v_quat [[buffer(4)]],
+    constant float4& pivot [[buffer(5)]],
+    device float* partial [[buffer(6)]],
+    uint idx [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    float g[6] = {0, 0, 0, 0, 0, 0};
+    if (idx < (uint)num_points) {
+        float3 vm = read_packed_float3(v_mean3d, idx);
+        float3 p = read_packed_float3(means3d, idx);
+        float4 q = float4(quats[4 * idx], quats[4 * idx + 1], quats[4 * idx + 2], quats[4 * idx + 3]);
+        float4 vq = float4(v_quat[4 * idx], v_quat[4 * idx + 1], v_quat[4 * idx + 2], v_quat[4 * idx + 3]);
+        if (all(isfinite(vm)) && all(isfinite(vq))) {
+            float3 moment = cross(p - pivot.xyz, vm);
+            // Quaternions are stored (w, x, y, z) in (.x, .y, .z, .w). A world rotation by w about axis e turns
+            // q into q + 0.5 * [0, e] (x) q.
+            float w = q.x, x = q.y, y = q.z, z = q.w;
+            moment.x += 0.5f * (vq.x * -x + vq.y * w + vq.z * -z + vq.w * y);
+            moment.y += 0.5f * (vq.x * -y + vq.y * z + vq.z * w + vq.w * -x);
+            moment.z += 0.5f * (vq.x * -z + vq.y * -y + vq.z * x + vq.w * w);
+            g[0] = vm.x; g[1] = vm.y; g[2] = vm.z;
+            g[3] = moment.x; g[4] = moment.y; g[5] = moment.z;
+        }
+    }
+    threadgroup float shared[8][6];
+    for (int k = 0; k < 6; k++) {
+        float s = simd_sum(g[k]);
+        if (lane == 0) shared[simd_id][k] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 6) {
+        float total = 0;
+        for (uint s = 0; s < 8; s++) total += shared[s][tid];
+        partial[tgid * 8 + tid] = total;
+    }
+}
+
 kernel void fused_adam_kernel(
     device float * params [[buffer(0)]],
     device const float * grads [[buffer(1)]],
@@ -1674,11 +1725,17 @@ kernel void fused_adam_kernel(
     constant float & bc2_sqrt [[buffer(7)]],
     constant float & eps [[buffer(8)]],
     constant uint & n [[buffer(9)]],
+    constant float & opacity_reg [[buffer(10)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= n) return;
 
     float g = grads[tid];
+    // Opacity group only (the others pass 0): L1 pull on the opacity, d(sigmoid(x))/dx times the weight.
+    if (opacity_reg != 0.0f) {
+        float s = 1.0f / (1.0f + exp(-params[tid]));
+        g += opacity_reg * s * (1.0f - s);
+    }
     float m = fma(beta1, exp_avg[tid], (1.0f - beta1) * g);
     float v = fma(beta2, exp_avg_sq[tid], (1.0f - beta2) * g * g);
 
@@ -3066,13 +3123,16 @@ constant float GAUSS_1D[11] = {
 
 #define SSIM_TG 16   // threadgroup dimension (16×16 = 256 threads)
 
+// Ground-truth images are stored as 8-bit RGB to save memory; expand to [0,1].
+inline float load_gt(constant uchar* gt, int idx) { return float(gt[idx]) * (1.0f / 255.0f); }
+
 // Forward pass 1: horizontal convolution of rendered and gt.
 // For each pixel, computes 5 horizontal partial sums per channel:
 //   h_mu_x, h_mu_y, h_sq_x, h_sq_y, h_cross_xy
 // Output: ssim_h_buf (H, W, 15) — 5 values × 3 channels
 kernel void ssim_h_fwd_kernel(
     constant float* rendered,       // (H, W, 3) HWC
-    constant float* gt,             // (H, W, 3) HWC
+    constant uchar* gt,             // (H, W, 3) HWC
     constant uint2& img_size,       // (W, H)
     device float* ssim_h_buf,       // (H, W, 15)
     uint2 gid [[thread_position_in_grid]],
@@ -3102,7 +3162,7 @@ kernel void ssim_h_fwd_kernel(
             float gv = 0.0f, rv = 0.0f;
             if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
                 uint idx = (gy * W + gx) * 3 + c;
-                gv = gt[idx];
+                gv = load_gt(gt, idx);
                 rv = rendered[idx];
             }
             tg_gt[c][sy][sx] = gv;
@@ -3139,7 +3199,7 @@ kernel void ssim_h_fwd_kernel(
 // Output: intermediates (H, W, 15) — same format as fused_loss_forward_kernel
 kernel void ssim_v_fwd_kernel(
     constant float* rendered,       // (H, W, 3) for L1
-    constant float* gt,             // (H, W, 3) for L1
+    constant uchar* gt,             // (H, W, 3) for L1
     constant float* ssim_h_buf,     // (H, W, 15)
     constant uint2& img_size,       // (W, H)
     constant float& ssim_weight,
@@ -3214,7 +3274,7 @@ kernel void ssim_v_fwd_kernel(
             ssim_sum += (A * B) / (Cd * D);
 
             // L1 for this channel
-            float gt_v  = gt[(py * W + px) * 3 + c];
+            float gt_v  = load_gt(gt, (py * W + px) * 3 + c);
             float rd_v  = rendered[(py * W + px) * 3 + c];
             l1_sum += fabs(gt_v - rd_v);
         }
@@ -3244,7 +3304,7 @@ kernel void ssim_v_fwd_kernel(
 // computes loss + derivative fields, then H convs derivatives to output buffer.
 // Eliminates loss_intermediates round-trip (130 MB/iter bandwidth saved).
 kernel void ssim_fused_v_fwd_h_bwd_kernel(
-    constant float* rendered, constant float* gt,
+    constant float* rendered, constant uchar* gt,
     constant float* ssim_h_buf, constant uint2& img_size,
     constant float& ssim_weight, constant float& inv_n,
     device float* deriv_h_buf, device atomic_float* loss_sum,
@@ -3302,7 +3362,7 @@ kernel void ssim_fused_v_fwd_h_bwd_kernel(
                 int gpx = base_gx + (int)dx, gpy = base_gy + (int)(dy + SSIM_HALF_WIN);
                 if (gpx >= 0 && gpx < (int)W && gpy >= 0 && gpy < (int)H) {
                     ssim_sum += (A * B) / (Cd * D);
-                    l1_sum += fabs(gt[(gpy*W+gpx)*3+c] - rendered[(gpy*W+gpx)*3+c]);
+                    l1_sum += fabs(load_gt(gt, (gpy*W+gpx)*3+c) - rendered[(gpy*W+gpx)*3+c]);
                 }
             }
         }
@@ -3415,7 +3475,7 @@ kernel void ssim_h_bwd_kernel(
 // Output: v_rendered (H, W, 3)
 kernel void ssim_v_bwd_kernel(
     constant float* rendered,       // (H, W, 3)
-    constant float* gt,             // (H, W, 3)
+    constant uchar* gt,             // (H, W, 3)
     constant float* ssim_h_buf,     // (H, W, 15)
     constant uint2& img_size,       // (W, H)
     constant float& ssim_weight,
@@ -3471,7 +3531,7 @@ kernel void ssim_v_bwd_kernel(
             }
 
             float rend_val = rendered[(py * W + px) * 3 + c];
-            float gt_val = gt[(py * W + px) * 3 + c];
+            float gt_val = load_gt(gt, (py * W + px) * 3 + c);
 
             float v_ssim = conv_f1 + rend_val * conv_f2 + gt_val * conv_f3;
             float v_l1 = (gt_val > rend_val) ? -1.0f : ((gt_val < rend_val) ? 1.0f : 0.0f);
@@ -3505,14 +3565,25 @@ kernel void densify_classify_kernel(
     constant int& check_screen       [[buffer(9)]],
     device int* split_flag           [[buffer(10)]],
     device int* dup_flag             [[buffer(11)]],
+    constant float* means            [[buffer(12)]],  // [N,3]
+    constant float4& region          [[buffer(13)]],  // subject sphere: xyz centre, w radius (<= 0: off)
+    constant float2& region_scales   [[buffer(14)]],  // gradient-threshold multipliers (inside, outside); <= 0 stops densifying
     uint idx [[thread_position_in_grid]]
 ) {
     if (idx >= (uint)N) return;
     float vc = vis_counts[idx];
     if (vc <= 0.0f) { split_flag[idx] = 0; dup_flag[idx] = 0; return; }
 
+    float effective_thresh = grad_thresh;
+    if (region.w > 0.0f) {
+        float3 p = float3(means[idx * 3], means[idx * 3 + 1], means[idx * 3 + 2]);
+        float k = (length(p - region.xyz) <= region.w) ? region_scales.x : region_scales.y;
+        if (k <= 0.0f) { split_flag[idx] = 0; dup_flag[idx] = 0; return; }
+        effective_thresh = grad_thresh * k;
+    }
+
     float avg_grad = (xys_grad_norm[idx] / vc) * half_max_dim;
-    bool high_grad = avg_grad > grad_thresh;
+    bool high_grad = avg_grad > effective_thresh;
 
     float s0 = scales[idx*3], s1 = scales[idx*3+1], s2 = scales[idx*3+2];
     float max_scale = max(max(exp(s0), exp(s1)), exp(s2));

@@ -8,11 +8,33 @@
 #include <algorithm>
 #include <random>
 #include <cmath>
+#include <cstring>
+#include <stdexcept>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 // ── Image loading ───────────────────────────────────────────────────────────
+
+static MTensor quantizeToGPU(const Image &src) {
+    MTensor out = gpu_empty({src.height, src.width, 3}, DType::UInt8);
+    uint8_t *dst = out.data<uint8_t>();
+    for (size_t i = 0; i < src.data.size(); i++) {
+        float v = std::min(std::max(src.data[i], 0.0f), 1.0f);
+        dst[i] = (uint8_t)(v * 255.0f + 0.5f);
+    }
+    return out;
+}
+
+static Image expandFromGPU(const MTensor &src) {
+    Image out;
+    out.height = (int)src.size(0);
+    out.width = (int)src.size(1);
+    const uint8_t *in = src.data<uint8_t>();
+    out.data.resize((size_t)out.width * out.height * 3);
+    for (size_t i = 0; i < out.data.size(); i++) out.data[i] = in[i] * (1.0f / 255.0f);
+    return out;
+}
 
 void Camera::loadImage(float downscaleFactor) {
     Image raw = imreadRGB(filePath);
@@ -48,30 +70,71 @@ void Camera::loadImage(float downscaleFactor) {
         k1 = k2 = k3 = p1 = p2 = 0;
     }
 
-    image = std::move(raw);
+    image1 = quantizeToGPU(raw);
 }
 
-Image Camera::getImage(int downscaleFactor) {
-    if (downscaleFactor <= 1) return image;
+bool Camera::loadImageHeader(float downscaleFactor) {
+    if (hasDistortion()) return false;
+    int w = 0, h = 0;
+    if (!imageFileSize(filePath, w, h)) return false;
 
-    auto it = imagePyramids.find(downscaleFactor);
-    if (it != imagePyramids.end()) return it->second;
+    // Same bookkeeping as loadImage, without the pixels.
+    if (width > 0 && height > 0 && (w != width || h != height)) {
+        float sx = (float)w / (float)width;
+        float sy = (float)h / (float)height;
+        fx *= sx; fy *= sy; cx *= sx; cy *= sy;
+    }
+    width = w; height = h;
+    if (downscaleFactor > 1.0f) {
+        int newW = (int)(width / downscaleFactor);
+        int newH = (int)(height / downscaleFactor);
+        float s = 1.0f / downscaleFactor;
+        fx *= s; fy *= s; cx *= s; cy *= s;
+        width = newW; height = newH;
+    }
+    streamed = true;
+    return true;
+}
 
-    int newW = image.width / downscaleFactor;
-    int newH = image.height / downscaleFactor;
-    Image scaled = resizeArea(image, newW, newH);
-    imagePyramids[downscaleFactor] = scaled;
-    return scaled;
+bool Camera::decodeStreamed(const std::string &path, int width, int height, std::vector<uint8_t> &out) {
+    return imreadRGB8(path, width, height, out);
+}
+
+MTensor Camera::imageTensor(const std::vector<uint8_t> &rgb, int width, int height) {
+    MTensor out = gpu_empty({height, width, 3}, DType::UInt8);
+    memcpy(out.data<uint8_t>(), rgb.data(), (size_t)width * height * 3);
+    return out;
+}
+
+MTensor Camera::fetchImage(int downscaleFactor) {
+    if (!streamed) return getGPUImage(downscaleFactor);
+    const int ds = std::max(downscaleFactor, 1);
+    const int w = width / ds, h = height / ds;
+    std::vector<uint8_t> rgb;
+    if (!decodeStreamed(filePath, w, h, rgb)) throw std::runtime_error("Failed to decode image: " + filePath);
+    return imageTensor(rgb, w, h);
 }
 
 MTensor& Camera::getGPUImage(int downscaleFactor) {
+    if (downscaleFactor <= 1) return image1;
+
     auto it = mtensorImageCache.find(downscaleFactor);
     if (it != mtensorImageCache.end()) return it->second;
-    Image img = getImage(downscaleFactor);
-    MTensor mt = gpu_empty({img.height, img.width, 3}, DType::Float32);
-    memcpy(mt.data_ptr(), img.ptr(), img.width * img.height * 3 * sizeof(float));
-    mtensorImageCache[downscaleFactor] = mt;
-    return mtensorImageCache[downscaleFactor];
+
+    int newW = (int)image1.size(1) / downscaleFactor;
+    int newH = (int)image1.size(0) / downscaleFactor;
+    Image scaled = resizeArea(expandFromGPU(image1), newW, newH);
+    return mtensorImageCache[downscaleFactor] = quantizeToGPU(scaled);
+}
+
+MTensor Camera::getImageFloatCpu(int downscaleFactor) {
+    const MTensor img = fetchImage(downscaleFactor);
+    MTensor out({img.size(0), img.size(1), 3}, DType::Float32);
+    float *dst = out.data<float>();
+    const uint8_t *src = img.data<uint8_t>();
+    size_t n = (size_t)img.size(0) * img.size(1) * 3;
+    for (size_t i = 0; i < n; i++) dst[i] = src[i] * (1.0f / 255.0f);
+    return out;
 }
 
 // ── Scale & center ──────────────────────────────────────────────────────────

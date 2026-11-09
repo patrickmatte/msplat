@@ -14,7 +14,10 @@ void saveGaussianPly(const std::string &path, GaussianParams &p, int step) {
     int64_t N = p.means.size(0);
     int numDc = (int)p.featuresDc.size(1);
     int frBases = (int)p.featuresRest.size(-2);
-    int numFr = frBases * 3;
+    // Pad to SH degree 3 (15 bases) with zeros: common splat readers such as
+    // MetalSplatter's SplatIO require all 45 f_rest properties to be present.
+    int outBases = std::max(frBases, 15);
+    int numFr = outBases * 3;
 
     o << "ply\nformat binary_little_endian 1.0\n";
     o << "comment msplat v" << step << "\n";
@@ -42,8 +45,8 @@ void saveGaussianPly(const std::string &path, GaussianParams &p, int step) {
         for (int j = 0; j < numDc; j++) row[c++] = dp[i*numDc+j];
         // Transpose [frBases, 3] → [3, frBases] for PLY convention
         for (int ch = 0; ch < 3; ch++)
-            for (int b = 0; b < frBases; b++)
-                row[c++] = frp[i*frBases*3 + b*3 + ch];
+            for (int b = 0; b < outBases; b++)
+                row[c++] = b < frBases ? frp[i*frBases*3 + b*3 + ch] : 0.0f;
         row[c++] = op[i];
         for (int j = 0; j < 3; j++)
             row[c++] = p.keepCrs ? std::log(std::exp(sp[i*3+j]) / p.scale) : sp[i*3+j];

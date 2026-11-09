@@ -18,6 +18,12 @@ Points readColmapPoints(const std::string &path);
 
 // Image I/O
 Image imreadRGB(const std::string &path);       // returns float32 [0,1] directly
+bool imageFileSize(const std::string &path, int &width, int &height);  // from the file header, no decoding
+// Decodes straight to packed 8-bit RGB at dstW x dstH. Big reductions use ImageIO's scaled JPEG decode, which is
+// much cheaper than decoding at full size; this is what a streamed training image costs per step.
+bool imreadRGB8(const std::string &path, int dstW, int dstH, std::vector<uint8_t> &out);
+// Same, as one 8-bit gray channel (dstW x dstH bytes): what the pose solver matches on.
+bool imreadGray8(const std::string &path, int dstW, int dstH, std::vector<uint8_t> &out);
 Image resizeArea(const Image &src, int dstW, int dstH);  // box-filter downscale
 void imwriteRGB(const std::string &path, const Image &img);  // save as PNG
 

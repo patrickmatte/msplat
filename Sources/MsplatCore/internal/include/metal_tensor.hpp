@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cassert>
 #include <cstring>
+#include <cstdio>
+#include <memory>
 
 // Forward-declare the Metal buffer type for C++ compatibility.
 // Full Metal/Metal.h is only needed in .mm files.
@@ -47,6 +49,9 @@ public:
         if (bytes == 0) bytes = 4;
         id<MTLBuffer> buf = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         _buffer = (__bridge_retained void*)buf;
+        // Shared ownership: the MTLBuffer is released when the last copy of this
+        // tensor goes away (views stay non-owning, see view()).
+        _owner = std::shared_ptr<void>(_buffer, [](void *p) { CFRelease(p); });
         _data = [buf contents];  // cache CPU-accessible pointer for C++ access
     }
 
@@ -100,9 +105,7 @@ public:
     }
 
     void reset() {
-#ifdef __OBJC__
-        if (_buffer) { CFRelease(_buffer); }
-#endif
+        _owner.reset();  // releases the MTLBuffer if this was the last owner; no-op for views
         _buffer = nullptr;
         _data = nullptr;
         _cpu_data.clear();
@@ -135,6 +138,7 @@ public:
 
 private:
     void* _buffer = nullptr;  // retained id<MTLBuffer> as void*
+    std::shared_ptr<void> _owner;  // owns the retained buffer (empty for views)
     void* _data = nullptr;    // cached CPU-accessible pointer (shared memory on Apple Silicon)
     std::vector<uint8_t> _cpu_data;
     std::vector<int64_t> _shape;

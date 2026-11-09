@@ -66,6 +66,14 @@ std::tuple<MTensor, float> msplat_train_step(
     float inv_max_dim
 );
 
+void msplat_set_opacity_reg(float perSplatWeight);
+/// Asks the next train step to also compute the gradient of the loss with respect to the camera pose.
+void msplat_request_pose_gradient(bool on, const float pivot[3]);
+/// Waits for the GPU and returns [shift xyz, rotation xyz] of that gradient; false when none was computed.
+bool msplat_read_pose_gradient(float out[6]);
+void msplat_set_background_offset(size_t bytes);
+void msplat_set_subject_region(const float centre[3], float radius, float insideScale, float outsideScale);
+
 int msplat_densify(
     int N, int buf_capacity,
     float grad_thresh, float size_thresh, float screen_thresh, int check_screen,
@@ -80,7 +88,21 @@ int msplat_densify(
     MTensor &split_prefix, MTensor &dup_prefix,
     MTensor &keep_flag, MTensor &keep_prefix,
     MTensor &block_totals, MTensor &compact_scratch,
-    MTensor &random_samples
+    MTensor &random_samples,
+    int pre_cull_count = 0
+);
+
+/// The population a densification would have before culling, N + 2 * splits + dups, and the number of splits.
+int msplat_densify_count(
+    int N,
+    float grad_thresh, float size_thresh, float screen_thresh, int check_screen,
+    MTensor &xys_grad_norm, MTensor &vis_counts, MTensor &max_2d_size,
+    float half_max_dim,
+    MTensor &means_buf, MTensor &scales_buf,
+    MTensor &split_flag, MTensor &dup_flag,
+    MTensor &split_prefix, MTensor &dup_prefix,
+    MTensor &block_totals,
+    int* out_splits
 );
 
 #endif

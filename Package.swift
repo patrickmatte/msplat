@@ -23,9 +23,13 @@ let package = Package(
                 .headerSearchPath("vendor/nanoflann/include"),
                 .define("USE_MPS"),
                 .unsafeFlags(["-fno-objc-arc"]),
+                // The pose solver and the host side of training are plain C++ loops: a Debug build (-O0) ran the solver
+                // 8 to 16 times slower (607 s instead of well under a minute on an iPhone).
+                .unsafeFlags(["-O3"], .when(configuration: .debug)),
             ],
             linkerSettings: [
                 .linkedFramework("Foundation"),
+                .linkedFramework("Accelerate"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("MetalPerformanceShaders"),
