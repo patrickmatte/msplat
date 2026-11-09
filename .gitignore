@@ -18,6 +18,8 @@ uv.lock
 
 # Swift
 swift/.build/
+.build/
+xcuserdata/
 MsplatCore.xcframework/
 swift/Sources/Msplat/Resources/
 
