@@ -618,7 +618,13 @@ int Model::loadCheckpoint(const std::string &filename) {
     // Rebuild backing buffers with loaded data (don't call setupOptimizers —
     // it would zero the optimizer state we just loaded)
     num_active = (int)numPts;
-    buf_capacity = num_active + num_active / 2 + 1024;   // densification grows it to exactly what it needs
+    // Room for the next densification round; densification grows it to exactly what it needs. With a splat limit, no
+    // more room than a normal run would have: past the limit a round only runs in the room the buffers already have,
+    // so 50% spare let a run paused and resumed at step 3000 of 7000 grow to 722k splats for a 500k limit.
+    int64_t room = num_active / 2 + 1024;
+    if (maxGaussians > 0)
+        room = std::min<int64_t>(room, std::max<int64_t>(maxGaussians - num_active, 0) + num_active / 10 + 1024);
+    buf_capacity = num_active + (int)room;
 
     // Copy gaussian params into oversized backing buffers
     auto allocBuf = [&](MTensor &buf, const MTensor &param) {
