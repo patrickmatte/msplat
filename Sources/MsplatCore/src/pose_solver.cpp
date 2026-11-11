@@ -1,6 +1,7 @@
 #define ACCELERATE_NEW_LAPACK 1
 #include "pose_solver.hpp"
 #include "loaders.hpp"
+#include "msplat_c_api.h"
 
 #include <Accelerate/Accelerate.h>
 #include <nlohmann/json.hpp>
@@ -410,6 +411,7 @@ struct BA {
     std::vector<int> ov, op;               // observation: view, point
     std::vector<float> ou, ovv;            // observed pixel
     std::vector<int> ptStart, ptObs;       // observations grouped by point
+    std::vector<std::vector<int>> linked;  // per camera, the later cameras that share a point with it, in order
     double huber = 1.5, sigC = 0.2, sigT = 0.05, sigF = 0.01;
     int cd = 6;                            // parameters per camera: rotation, position and, if refined, the focal scale
 
@@ -420,6 +422,19 @@ struct BA {
         ptObs.assign(op.size(), 0);
         std::vector<int> fill(ptStart.begin(), ptStart.end() - 1);
         for (size_t o = 0; o < op.size(); o++) ptObs[fill[op[o]]++] = (int)o;
+
+        // The reduced camera system only has blocks for cameras that share a point.
+        std::vector<uint64_t> pairs;
+        for (int p = 0; p < np; p++)
+            for (int a = ptStart[p]; a < ptStart[p + 1]; a++)
+                for (int b = ptStart[p]; b < ptStart[p + 1]; b++) {
+                    const int i = ov[ptObs[a]], j = ov[ptObs[b]];
+                    if (i > j) pairs.push_back((uint64_t)j << 32 | (uint32_t)i);
+                }
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        linked.assign(n, {});
+        for (uint64_t pair : pairs) linked[pair >> 32].push_back((int)(pair & 0xffffffffu));
     }
 
     // Error in pixels of every observation; the robust cost with the priors.
@@ -524,11 +539,31 @@ struct BA {
             o[6] = (a[3] * a[7] - a[4] * a[6]) * id; o[7] = (a[1] * a[6] - a[0] * a[7]) * id; o[8] = (a[0] * a[4] - a[1] * a[3]) * id;
         }
         // reduced camera system:  S = U - sum W V^-1 W^T,   rhs = -g_c + sum W V^-1 g_p
-        std::vector<double> S((size_t)dim * dim, 0), rhs(dim);
+        // A camera only shares points with the cameras near it, so S is sparse: a dense one grows with the square of the
+        // views (250 MB for 800) and its solve with the cube. Its lower triangle is stored by columns: in each, the
+        // camera's own block, then the blocks of the cameras it is linked to.
+        std::vector<long> colStart((size_t)dim + 1, 0);
+        for (int j = 0; j < n; j++)
+            for (int b = 0; b < CD; b++)
+                colStart[(size_t)j * CD + b + 1] = colStart[(size_t)j * CD + b] + (CD - b) + (long)CD * (long)linked[j].size();
+        std::vector<int> rowIndex((size_t)colStart[dim]);
+        for (int j = 0; j < n; j++)
+            for (int b = 0; b < CD; b++) {
+                long e = colStart[(size_t)j * CD + b];
+                for (int a = b; a < CD; a++) rowIndex[(size_t)e++] = j * CD + a;
+                for (int i : linked[j]) for (int a = 0; a < CD; a++) rowIndex[(size_t)e++] = i * CD + a;
+            }
+        std::vector<double> S((size_t)colStart[dim], 0), rhs(dim);
+        // The entry for camera i's parameter a and camera j's parameter b, with i >= j (a >= b when i == j); k is i's place
+        // in linked[j].
+        auto entry = [&](int i, int a, int j, int b, int k) -> double& {
+            const long start = colStart[(size_t)j * CD + b];
+            return S[(size_t)(i == j ? start + (a - b) : start + (CD - b) + (long)k * CD + a)];
+        };
         for (int i = 0; i < n; i++)
             for (int a = 0; a < CD; a++) {
                 rhs[i * CD + a] = -gc[(size_t)i * CD + a];
-                for (int b = 0; b < CD; b++) S[(size_t)(i * CD + a) * dim + i * CD + b] = U[(size_t)i * CD * CD + a * CD + b];
+                for (int b = 0; b <= a; b++) entry(i, a, i, b, 0) = U[(size_t)i * CD * CD + a * CD + b];
             }
         std::vector<double> T;   // W V^-1 for the observations of one point
         for (int p = 0; p < np; p++) {
@@ -548,22 +583,40 @@ struct BA {
             }
             for (int ka = 0; ka < m; ka++) {
                 const int oa = ptObs[ptStart[p] + ka];
+                const int ia = ov[oa];
                 const double* Ta = &T[(size_t)ka * CD * 3];
                 for (int kb = 0; kb < m; kb++) {
                     const int ob = ptObs[ptStart[p] + kb];
+                    const int ib = ov[ob];
+                    if (ia < ib) continue;      // upper triangle: the mirror pair adds the same block below
+                    const int k = ia == ib ? 0 : (int)(std::lower_bound(linked[ib].begin(), linked[ib].end(), ia) - linked[ib].begin());
                     const double* Wb = &Wo[(size_t)ob * CD * 3];
                     for (int a = 0; a < CD; a++)
-                        for (int b = 0; b < CD; b++)
-                            S[(size_t)(ov[oa] * CD + a) * dim + ov[ob] * CD + b] -=
+                        for (int b = 0; b < (ia == ib ? a + 1 : CD); b++)
+                            entry(ia, a, ib, b, k) -=
                                 Ta[a * 3 + 0] * Wb[b * 3 + 0] + Ta[a * 3 + 1] * Wb[b * 3 + 1] + Ta[a * 3 + 2] * Wb[b * 3 + 2];
                 }
             }
         }
-        // Cholesky solve (S is symmetric positive definite; only a triangle is read)
+        // Sparse Cholesky solve (S is symmetric positive definite)
+        SparseMatrix_Double A;
+        A.structure.rowCount = dim;
+        A.structure.columnCount = dim;
+        A.structure.columnStarts = colStart.data();
+        A.structure.rowIndices = rowIndex.data();
+        A.structure.attributes = SparseAttributes_t();
+        A.structure.attributes.kind = SparseSymmetric;
+        A.structure.attributes.triangle = SparseLowerTriangle;
+        A.structure.blockSize = 1;
+        A.data = S.data();
+        SparseOpaqueFactorization_Double factor = SparseFactor(SparseFactorizationCholesky, A);
+        if (factor.status != SparseStatusOK) { SparseCleanup(factor); return false; }
         std::vector<double> dc = rhs;
-        __LAPACK_int ld = dim, nrhs = 1, info = 0, nn = dim;
-        dposv_("L", &nn, &nrhs, S.data(), &ld, dc.data(), &ld, &info);
-        if (info != 0) return false;
+        DenseVector_Double x;
+        x.count = dim;
+        x.data = dc.data();
+        SparseSolve(factor, x);
+        SparseCleanup(factor);
         // back-substitute the points:  dp = -V^-1 (g_p + sum W^T dc)
         std::vector<double> acc((size_t)np * 3, 0);
         for (size_t o = 0; o < M; o++) {
@@ -673,7 +726,7 @@ bool solve(const std::string& datasetDir, const std::string& outTransforms, cons
         auto& frames = root["frames"];
         const int n = (int)frames.size();
         if (n < 8) { error = "too few views"; return false; }
-        if (n > 800) { error = "more than 800 views: the solver would need too much memory"; return false; }
+        if (n > MSPLAT_SOLVER_MAX_VIEWS) { error = "more than " + std::to_string(MSPLAT_SOLVER_MAX_VIEWS) + " views"; return false; }
         const float scale = options.scale;
         const int fullW = root.value("w", 1920), fullH = root.value("h", 1440);
         const int W = (int)(fullW * scale), H = (int)(fullH * scale);

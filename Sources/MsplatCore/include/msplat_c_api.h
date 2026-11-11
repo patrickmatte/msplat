@@ -179,6 +179,9 @@ typedef struct {
     int newPoints;        // triangulated corners added to the seed cloud written to `pointsOut`
 } MsplatSolveResult;
 
+/// The most views msplat_solve_poses takes: as many as the app trains on.
+#define MSPLAT_SOLVER_MAX_VIEWS 1500
+
 /// Solves the camera poses of a dataset from its photos, starting from the captured (ARKit) poses: corner
 /// matching between neighbouring views and a bundle adjustment. Writes `outTransforms`, the dataset's
 /// transforms.json with the solved poses and absolute image paths. Returns false on failure or cancel and puts

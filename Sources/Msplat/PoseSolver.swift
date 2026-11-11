@@ -26,6 +26,9 @@ public enum PoseSolver {
         public var errorDescription: String? { message }
     }
 
+    /// The most views `solve` takes.
+    public static let maxViews = Int(MSPLAT_SOLVER_MAX_VIEWS)
+
     private final class Progress {
         let handler: (String, Double) -> Bool
         init(_ handler: @escaping (String, Double) -> Bool) { self.handler = handler }
