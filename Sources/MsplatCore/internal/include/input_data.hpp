@@ -1,7 +1,9 @@
 #ifndef INPUT_DATA_H
 #define INPUT_DATA_H
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 #include <tuple>
@@ -18,12 +20,22 @@ struct Image {
     const float* ptr() const { return data.data(); }
 };
 
+// A table each 8-bit sample of a photo goes through as it is loaded.
+using ToneTable = std::array<uint8_t, 256>;
+
+// Brightens sRGB photos by `stops` with a roll-off at the top: in linear light y = g x / (1 + (g - 1) x), g = 2^stops,
+// which has slope g in the shadows and keeps white at white, so highlights are compressed instead of clipped. For a
+// capture exposed `stops` under. Null for 0.
+std::shared_ptr<const ToneTable> exposureLiftTable(float stops);
+
 struct Camera {
     int width = 0, height = 0;
     float fx = 0, fy = 0, cx = 0, cy = 0;
     float k1 = 0, k2 = 0, k3 = 0, p1 = 0, p2 = 0;
     float camToWorld[16] = {};  // 4x4 row-major, camera-to-world (OpenGL: Y-up, Z-back)
     std::string filePath;
+    // Applied to the photo's samples when it is loaded or decoded; null: as stored.
+    std::shared_ptr<const ToneTable> tone;
 
     // Training image as 8-bit RGB (H, W, 3) in shared GPU memory. This is the only full-size
     // copy: float32 would be 4x the memory, and a separate CPU copy would double it again.
@@ -44,8 +56,10 @@ struct Camera {
     MTensor& getGPUImage(int downscaleFactor);   // UInt8 (H, W, 3); 1 = full size. Not for streamed cameras.
     // Same image, by value, and works for streamed cameras (decoding it now).
     MTensor fetchImage(int downscaleFactor);
-    // Packed 8-bit RGB of the level `downscaleFactor` of a streamed camera; safe to call from another thread.
-    static bool decodeStreamed(const std::string &path, int width, int height, std::vector<uint8_t> &out);
+    // Packed 8-bit RGB of the level `downscaleFactor` of a streamed camera, through `tone` if given; safe to call from
+    // another thread.
+    static bool decodeStreamed(const std::string &path, int width, int height, std::vector<uint8_t> &out,
+                               const ToneTable *tone = nullptr);
     static MTensor imageTensor(const std::vector<uint8_t> &rgb, int width, int height);
     MTensor getImageFloatCpu(int downscaleFactor);  // float32 [0,1] (H, W, 3), for evaluation
     bool hasDistortion() const { return k1 != 0 || k2 != 0 || k3 != 0 || p1 != 0 || p2 != 0; }

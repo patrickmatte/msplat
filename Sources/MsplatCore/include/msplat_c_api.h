@@ -123,8 +123,10 @@ typedef void* MsplatDataset;
 typedef void (*MsplatLoadProgress)(int done, int total, void* userData);
 void msplat_set_load_progress(MsplatLoadProgress callback, void* userData);
 
+/// `exposureLift`: brighten every photo by that many stops as it is loaded, highlights rolled off instead of clipped
+/// (0: as stored).
 MsplatDataset msplat_dataset_create(const char* path, float downscaleFactor,
-                                     bool evalMode, int testEvery, int maxViews, bool streamImages);
+                                     bool evalMode, int testEvery, int maxViews, bool streamImages, float exposureLift);
 void msplat_dataset_destroy(MsplatDataset ds);
 int msplat_dataset_num_train(MsplatDataset ds);
 int msplat_dataset_num_test(MsplatDataset ds);

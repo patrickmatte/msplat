@@ -96,8 +96,10 @@ public:
     /// `streamImages` keeps no pixels in memory: each step decodes its photo from disk at the training size (with
     /// the next one prepared on another thread). Loading is instant and memory no longer grows with the number
     /// of views, so large images train on a phone; it costs some CPU per step.
+    /// `exposureLift` brightens every photo by that many stops as it is loaded (see `exposureLiftTable`): for a capture
+    /// exposed under to keep its highlights.
     Dataset(const std::string& path, float downscaleFactor,
-            bool evalMode, int testEvery, int maxViews = 0, bool streamImages = false);
+            bool evalMode, int testEvery, int maxViews = 0, bool streamImages = false, float exposureLift = 0);
     ~Dataset();
 
     Dataset(const Dataset&) = delete;

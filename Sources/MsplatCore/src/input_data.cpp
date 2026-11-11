@@ -16,6 +16,25 @@ using json = nlohmann::json;
 
 // ── Image loading ───────────────────────────────────────────────────────────
 
+std::shared_ptr<const ToneTable> exposureLiftTable(float stops) {
+    if (!(std::abs(stops) > 1e-3f)) return nullptr;
+    const double g = std::exp2((double)stops);
+    auto table = std::make_shared<ToneTable>();
+    for (int i = 0; i < 256; i++) {
+        const double v = i / 255.0;
+        const double x = v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);   // sRGB to linear
+        const double y = g * x / (1 + (g - 1) * x);
+        const double e = y <= 0.0031308 ? 12.92 * y : 1.055 * std::pow(y, 1 / 2.4) - 0.055;
+        (*table)[i] = (uint8_t)std::lround(std::clamp(e, 0.0, 1.0) * 255);
+    }
+    return table;
+}
+
+static void applyTone(uint8_t *samples, size_t count, const ToneTable *tone) {
+    if (!tone) return;
+    for (size_t i = 0; i < count; i++) samples[i] = (*tone)[samples[i]];
+}
+
 static MTensor quantizeToGPU(const Image &src) {
     MTensor out = gpu_empty({src.height, src.width, 3}, DType::UInt8);
     uint8_t *dst = out.data<uint8_t>();
@@ -71,6 +90,8 @@ void Camera::loadImage(float downscaleFactor) {
     }
 
     image1 = quantizeToGPU(raw);
+    // The smaller levels are made from this one, so they carry the tone too.
+    applyTone(image1.data<uint8_t>(), (size_t)image1.numel(), tone.get());
 }
 
 bool Camera::loadImageHeader(float downscaleFactor) {
@@ -96,8 +117,11 @@ bool Camera::loadImageHeader(float downscaleFactor) {
     return true;
 }
 
-bool Camera::decodeStreamed(const std::string &path, int width, int height, std::vector<uint8_t> &out) {
-    return imreadRGB8(path, width, height, out);
+bool Camera::decodeStreamed(const std::string &path, int width, int height, std::vector<uint8_t> &out,
+                            const ToneTable *tone) {
+    if (!imreadRGB8(path, width, height, out)) return false;
+    applyTone(out.data(), out.size(), tone);
+    return true;
 }
 
 MTensor Camera::imageTensor(const std::vector<uint8_t> &rgb, int width, int height) {
@@ -111,7 +135,7 @@ MTensor Camera::fetchImage(int downscaleFactor) {
     const int ds = std::max(downscaleFactor, 1);
     const int w = width / ds, h = height / ds;
     std::vector<uint8_t> rgb;
-    if (!decodeStreamed(filePath, w, h, rgb)) throw std::runtime_error("Failed to decode image: " + filePath);
+    if (!decodeStreamed(filePath, w, h, rgb, tone.get())) throw std::runtime_error("Failed to decode image: " + filePath);
     return imageTensor(rgb, w, h);
 }
 

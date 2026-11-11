@@ -35,10 +35,12 @@ static MsplatLoadProgress g_loadProgress = nullptr;
 static void* g_loadProgressUserData = nullptr;
 
 Dataset::Dataset(const std::string& path, float downscaleFactor,
-                 bool evalMode, int testEvery, int maxViews, bool streamImages)
+                 bool evalMode, int testEvery, int maxViews, bool streamImages, float exposureLift)
     : impl(std::make_unique<Impl>())
 {
     impl->data = inputDataFromX(path);
+    if (auto tone = exposureLiftTable(exposureLift))
+        for (auto& cam : impl->data.cameras) cam.tone = tone;
 
     // Split first, while the cameras are still just poses: splitting copies the camera
     // vector, and doing that after the images were decoded held every image twice.
@@ -129,7 +131,7 @@ struct Trainer::Impl {
             auto ready = prefetch.pixels.get();
             if (prefetch.camera == camIdx && prefetch.level == level) rgb = std::move(ready);
         }
-        if (rgb.empty() && !Camera::decodeStreamed(cam.filePath, w, h, rgb))
+        if (rgb.empty() && !Camera::decodeStreamed(cam.filePath, w, h, rgb, cam.tone.get()))
             throw std::runtime_error("Failed to decode image: " + cam.filePath);
         return Camera::imageTensor(rgb, w, h);
     }
@@ -142,9 +144,9 @@ struct Trainer::Impl {
         const int level = model->getDownscaleFactor(nextStep);
         prefetch.camera = next;
         prefetch.level = level;
-        prefetch.pixels = std::async(std::launch::async, [path = cam.filePath, w = cam.width / level, h = cam.height / level] {
+        prefetch.pixels = std::async(std::launch::async, [path = cam.filePath, w = cam.width / level, h = cam.height / level, tone = cam.tone] {
             std::vector<uint8_t> rgb;
-            if (!Camera::decodeStreamed(path, w, h, rgb)) rgb.clear();
+            if (!Camera::decodeStreamed(path, w, h, rgb, tone.get())) rgb.clear();
             return rgb;
         });
     }
@@ -690,8 +692,8 @@ static msplat::Config configFromC(MsplatConfig c) {
 }
 
 MsplatDataset msplat_dataset_create(const char* path, float downscaleFactor,
-                                     bool evalMode, int testEvery, int maxViews, bool streamImages) {
-    auto* ds = new msplat::Dataset(std::string(path), downscaleFactor, evalMode, testEvery, maxViews, streamImages);
+                                     bool evalMode, int testEvery, int maxViews, bool streamImages, float exposureLift) {
+    auto* ds = new msplat::Dataset(std::string(path), downscaleFactor, evalMode, testEvery, maxViews, streamImages, exposureLift);
     return static_cast<MsplatDataset>(ds);
 }
 

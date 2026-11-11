@@ -26,10 +26,13 @@ public class GaussianDataset {
     ///   - streamImages: Decode each photo from disk when a step needs it instead of holding all of them in
     ///     memory. Loading is instant and memory does not grow with the number of views, so photos can train
     ///     at 75% or 100% of their size; the CPU decodes one photo per step.
+    ///   - exposureLift: Brighten every photo by this many stops as it is loaded, with the highlights rolled off
+    ///     instead of clipped: for a capture exposed under to keep them. 0 trains on the photos as stored.
     public init(path: String, downscaleFactor: Float = 1.0,
-                evalMode: Bool = false, testEvery: Int32 = 8, maxViews: Int32 = 0, streamImages: Bool = false) {
+                evalMode: Bool = false, testEvery: Int32 = 8, maxViews: Int32 = 0, streamImages: Bool = false,
+                exposureLift: Float = 0) {
         ensureMetallibConfigured()
-        handle = msplat_dataset_create(path, downscaleFactor, evalMode, testEvery, maxViews, streamImages)
+        handle = msplat_dataset_create(path, downscaleFactor, evalMode, testEvery, maxViews, streamImages, exposureLift)
     }
 
     deinit {
