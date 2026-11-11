@@ -346,33 +346,35 @@ void Model::afterTrain(int step){
                 msplat_set_subject_region(zero, 0, 1, 1);
             }
 
-            // How many slots does this round need? Past the splat limit it still runs when that fits the
-            // buffers already allocated: it adds no memory, and culling noisy seed points helps quality.
+            // How many slots does this round need?
             int splits = 0;
             int populationBeforeCull = msplat_densify_count(
                 num_active, densifyGradThresh, densifySizeThresh, splitScreenSize, check_screen,
                 xysGradNorm, visCounts, max2DSize, half_max_dim, means_buf, scales_buf,
                 densify_split_flag, densify_dup_flag, densify_split_prefix, densify_dup_prefix,
                 densify_block_totals, &splits);
-            bool fits = populationBeforeCull <= buf_capacity;
-            // When the buffers cannot grow (the splat limit is reached, or the phone is short of memory), a round that
-            // needs more room than there is still runs with a higher split threshold: only the splats with the
-            // strongest gradient split, and the faint ones it prunes make room, so the budget moves to where the
-            // detail is instead of freezing where it happened to be.
+            // The most the round may reach before its cull: what the buffers hold once they cannot grow (the phone is
+            // short of memory), and never more than the splat limit. The buffers alone do not keep to the limit: they
+            // start at 1.5 times the seed points, and a room capture can have more of those than the limit (623k seeds
+            // for a 500k limit reached 915k splats).
+            const int64_t room = std::min<int64_t>(memoryStopped ? buf_capacity : INT64_MAX,
+                                                   maxGaussians > 0 ? std::max(maxGaussians, numPointsBefore) : INT64_MAX);
+            // A round that needs more still runs, with a higher split threshold: only the splats with the strongest
+            // gradient split, and the faint ones it prunes make room, so the budget moves to where the detail is
+            // instead of freezing where it happened to be. If even that is too many (seeds past the limit), the round
+            // only prunes: culling noisy seed points helps quality.
             float splitThreshold = densifyGradThresh;
-            const bool growthBlocked = memoryStopped || (maxGaussians > 0 && num_active >= maxGaussians);
-            if (doDensification && growthBlocked && !fits) {
-                for (int attempt = 0; attempt < 10 && !fits; attempt++) {
-                    splitThreshold *= 1.5f;
+            if (doDensification && populationBeforeCull > room) {
+                for (int attempt = 0; attempt < 11 && populationBeforeCull > room; attempt++) {
+                    splitThreshold = attempt < 10 ? splitThreshold * 1.5f : INFINITY;
                     populationBeforeCull = msplat_densify_count(
                         num_active, splitThreshold, densifySizeThresh, splitScreenSize, check_screen,
                         xysGradNorm, visCounts, max2DSize, half_max_dim, means_buf, scales_buf,
                         densify_split_flag, densify_dup_flag, densify_split_prefix, densify_dup_prefix,
                         densify_block_totals, &splits);
-                    fits = populationBeforeCull <= buf_capacity;
                 }
             }
-            if (growthBlocked && !fits) doDensification = false;
+            bool fits = populationBeforeCull <= buf_capacity;
 #if !TARGET_OS_IPHONE
             if (getenv("GOV_OLD") && memoryStopped) doDensification = false;     // test only: the old rule, no rounds once the memory is short
 #endif
