@@ -54,6 +54,19 @@ public class GaussianTrainer {
         msplat_trainer_load_poses(handle, path)
     }
 
+    /// Saves the training photos' calibration warp tables (`TrainingConfig.calibWarp`); pair it with a checkpoint.
+    /// Before the warp has started there is nothing to save, and it succeeds.
+    @discardableResult
+    public func saveCalibWarp(to path: String) -> Bool {
+        msplat_trainer_save_calib_warp(handle, path)
+    }
+
+    /// Restores tables saved by `saveCalibWarp`. False when the file is missing or was made for another set of views.
+    @discardableResult
+    public func loadCalibWarp(from path: String) -> Bool {
+        msplat_trainer_load_calib_warp(handle, path)
+    }
+
     /// Render a camera view as RGB float32 pixel data.
     public func render(cameraIndex: Int, useTest: Bool = false) -> PixelData {
         let buf = msplat_trainer_render(handle, Int32(cameraIndex), useTest)

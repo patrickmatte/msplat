@@ -82,6 +82,12 @@ struct Model{
   /// covered, so a splat that lets the background show through is penalised by a different amount each
   /// step: haze and floaters become expensive and surfaces turn opaque. About +0.3 dB on held-out photos.
   bool wantPoseGradient = false;   // set by the trainer for the next step
+  /// Warp each training photo through its own table while training, from `calibWarpStart` (msplat_set_calib_warp).
+  bool calibWarp = false;
+  int calibWarpStart = 1000;
+  int warpCamera = -1;   // the training camera of the next step, set by the trainer; -1 for none
+  MTensor calibTable;    // training cameras x kCalibGrid x kCalibGrid x 2 offsets, in units of the focal length
+  static constexpr int kCalibGrid = 9;
   bool randomBackground = false;
   MTensor backgroundRing;   // 256 colours; step n uses slot n % 256
   int backgroundSlot = 0;

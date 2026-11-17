@@ -161,6 +161,7 @@ struct MetalContext {
     id<MTLComputePipelineState> ssim_v_fwd_kernel_cpso;
     id<MTLComputePipelineState> ssim_fused_v_fwd_h_bwd_kernel_cpso;
     id<MTLComputePipelineState> ssim_v_bwd_kernel_cpso;
+    id<MTLComputePipelineState> calib_warp_forward_kernel_cpso, calib_warp_accumulate_kernel_cpso, calib_warp_update_kernel_cpso;
     id<MTLComputePipelineState> pose_grad_reduce_kernel_cpso;
     // Backward pipeline kernels
     id<MTLComputePipelineState> project_and_sh_backward_kernel_cpso;
@@ -265,6 +266,9 @@ MetalContext* init_msplat_metal_context() {
     ctx->ssim_v_fwd_kernel_cpso                   = load(@"ssim_v_fwd_kernel");
     ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso       = load(@"ssim_fused_v_fwd_h_bwd_kernel");
     ctx->ssim_v_bwd_kernel_cpso                   = load(@"ssim_v_bwd_kernel");
+    ctx->calib_warp_forward_kernel_cpso           = load(@"calib_warp_forward_kernel");
+    ctx->calib_warp_accumulate_kernel_cpso        = load(@"calib_warp_accumulate_kernel");
+    ctx->calib_warp_update_kernel_cpso            = load(@"calib_warp_update_kernel");
     ctx->pose_grad_reduce_kernel_cpso             = load(@"pose_grad_reduce_kernel");
     // Backward pipeline
     ctx->project_and_sh_backward_kernel_cpso      = load(@"project_and_sh_backward_kernel");
@@ -359,6 +363,13 @@ void msplat_drain_stage_times(std::vector<double> stage_times[], int max_stages,
 // Cached buffer pool — all intermediate GPU buffers are reused across iterations.
 // Sizes only change at densification (every 100 steps); between densifications
 // this eliminates all per-iteration GPU allocations.
+// The calibration warp of the next training step (msplat_set_calib_warp).
+static bool g_cw_on = false;
+static MTensor* g_cw_table = nullptr;
+static int g_cw_camera = 0, g_cw_grid = 9;
+static MTensor* g_loss_gt = nullptr;   // the photo the loss of the step being encoded reads
+struct CalibWarpParams { uint32_t width, height, grid; float fx, fy, inv_n_scale; };
+
 struct FusedTensorCache {
     int fwd_num_points = 0, img_height = 0, img_width = 0, num_tiles = 0;
     int64_t capacity = 0;
@@ -377,6 +388,9 @@ struct FusedTensorCache {
     MTensor loss_intermediates;
     MTensor ssim_h_buf;
     MTensor tile_bins, loss_sum;
+    // Calibration warp: the warped photo, and the Gauss-Newton sums of the table points.
+    MTensor cw_warped, cw_acc;
+    int cw_height = 0, cw_width = 0, cw_grid = 0;
 
     // Tile-local sorting buffers
     MTensor tile_offsets, tile_scatter_counters;
@@ -1041,19 +1055,21 @@ std::tuple<MTensor, float> msplat_train_step(
 
     // Fused loss: ssim_h_fwd → fused_v_fwd_h_bwd → ssim_v_bwd
     // Eliminates loss_intermediates round-trip (130 MB/iter bandwidth saved).
+    // The photo the loss reads: the warped copy when the calibration warp is on.
+    g_loss_gt = &gt;
     auto encode_loss_fwd_bwd = [&](id<MTLComputeCommandEncoder> enc) {
         MTLSize grid = MTLSizeMake(img_width, img_height, 1);
         MTLSize tg = MTLSizeMake(16, 16, 1);
         // Pass 1: H conv on images → ssim_h_buf
         [enc setComputePipelineState:ctx->ssim_h_fwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:2];
         ENC_BUF(enc, g_tcache.ssim_h_buf, 3);
         [enc dispatchThreads:grid threadsPerThreadgroup:tg];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Pass 2: Fused V fwd + H bwd
         [enc setComputePipelineState:ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
         ENC_BUF(enc, g_tcache.ssim_h_buf, 2);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
         ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5);
@@ -1062,7 +1078,7 @@ std::tuple<MTensor, float> msplat_train_step(
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         // Pass 3: V bwd
         [enc setComputePipelineState:ctx->ssim_v_bwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
         ENC_BUF(enc, loss_intermediates, 2);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
         ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5);
@@ -1354,12 +1370,31 @@ std::tuple<MTensor, float> msplat_train_step(
         }];
 
     } else {
+        // The calibration warp of this step (the profiling path above trains without it).
+        const bool cw_active = g_cw_on;
+        CalibWarpParams cw_params = {img_width, img_height, (uint32_t)g_cw_grid, fx, fy, 1.0f / (loss_inv_n * (1.0f - ssim_weight))};
+        const NSUInteger cw_table_offset = (NSUInteger)g_cw_camera * g_cw_grid * g_cw_grid * 2 * sizeof(float);
+        if (cw_active) {
+            if (g_tcache.cw_height != (int)img_height || g_tcache.cw_width != (int)img_width || !g_tcache.cw_warped.defined()) {
+                g_tcache.cw_warped = mtensor_empty(ctx->device, {(int64_t)img_height, (int64_t)img_width, 3}, DType::UInt8);
+                g_tcache.cw_height = img_height; g_tcache.cw_width = img_width;
+            }
+            if (g_tcache.cw_grid != g_cw_grid || !g_tcache.cw_acc.defined()) {
+                g_tcache.cw_acc = mtensor_empty(ctx->device, {(int64_t)g_cw_grid * g_cw_grid * 5}, DType::Float32);
+                g_tcache.cw_grid = g_cw_grid;
+            }
+        }
         // Production: single encoder for everything
         id<MTLCommandBuffer> command_buffer = ctx->getCommandBuffer();
         assert(command_buffer && "Failed to retrieve command buffer reference");
 
         dispatch_sync(ctx->d_queue, ^(){
             do_blit_zero(command_buffer);
+            if (cw_active) {
+                id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
+                [blit fillBuffer:g_tcache.cw_acc.buffer() range:NSMakeRange(0, g_tcache.cw_acc.nbytes()) value:0];
+                [blit endEncoding];
+            }
 
             id<MTLComputeCommandEncoder> enc = [command_buffer computeCommandEncoder];
             assert(enc && "Failed to create compute command encoder");
@@ -1371,9 +1406,37 @@ std::tuple<MTensor, float> msplat_train_step(
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_rast_fwd(enc);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (cw_active) {
+                // The photo through this camera's table, for the loss.
+                [enc setComputePipelineState:ctx->calib_warp_forward_kernel_cpso];
+                ENC_BUF(enc, gt, 0); ENC_BUF(enc, out_img, 1);
+                [enc setBuffer:g_cw_table->buffer() offset:cw_table_offset atIndex:2];
+                [enc setBytes:&cw_params length:sizeof(cw_params) atIndex:3];
+                ENC_BUF(enc, g_tcache.cw_warped, 4);
+                [enc dispatchThreads:MTLSizeMake(img_width, img_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                g_loss_gt = &g_tcache.cw_warped;
+            }
             // --- Fused loss forward + backward ---
             encode_loss_fwd_bwd(enc);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (cw_active) {
+                // Fit the table: the Gauss-Newton sums from the loss gradient, then one damped step.
+                [enc setComputePipelineState:ctx->calib_warp_accumulate_kernel_cpso];
+                ENC_BUF(enc, g_tcache.cw_warped, 0); ENC_BUF(enc, out_img, 1); ENC_BUF(enc, v_rendered, 2);
+                [enc setBuffer:g_cw_table->buffer() offset:cw_table_offset atIndex:3];
+                [enc setBytes:&cw_params length:sizeof(cw_params) atIndex:4];
+                ENC_BUF(enc, g_tcache.cw_acc, 5);
+                [enc dispatchThreads:MTLSizeMake(img_width, img_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:ctx->calib_warp_update_kernel_cpso];
+                [enc setBuffer:g_cw_table->buffer() offset:cw_table_offset atIndex:0];
+                ENC_BUF(enc, g_tcache.cw_acc, 1);
+                [enc setBytes:&cw_params length:sizeof(cw_params) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                g_loss_gt = &gt;
+            }
             encode_rast_bwd(enc);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_proj_sh_bwd_adam(enc);
@@ -1399,6 +1462,11 @@ std::tuple<MTensor, float> msplat_train_step(
 // multipliers inside and outside it. Radius <= 0 turns the region off.
 static float g_subject_region[4] = {0, 0, 0, 0};
 static float g_subject_scales[2] = {1, 1};
+
+void msplat_set_calib_warp(bool on, MTensor* table, int camera, int grid) {
+    g_cw_on = on && table && table->defined();
+    g_cw_table = table; g_cw_camera = camera; g_cw_grid = grid;
+}
 
 void msplat_set_background_offset(size_t bytes) {
     g_background_offset = bytes;

@@ -3830,3 +3830,189 @@ kernel void zero_buffer_kernel(
 ) {
     if (idx < count) buf[idx] = 0;
 }
+
+// ============================================================================
+// Per-photo calibration warp. Each training photo has a GRID x GRID table of 2D offsets, in units of the
+// focal length (pixels / f), spanning the image corner to corner. The loss reads the photo resampled through the
+// bilinearly interpolated table, so a photo's small calibration error (focus breathing, rolling shutter, a pose a
+// little off) stops blurring the scene. The table is fitted by one damped Gauss-Newton step a visit, from the loss's
+// own gradient on the render. On a 501-photo bowl room at the High schedule: a shift-tolerant detail match of 0.714
+// against 0.687 with pose refinement, which it replaces.
+// ============================================================================
+
+#define CW_EPS 0.03f
+
+struct CalibWarpParams {
+    uint width, height, grid;
+    float fx, fy;
+    float inv_n_scale;     // 1 / (loss_inv_n * (1 - ssim_weight)): the loss gradient in units of a Charbonnier residual
+};
+
+// The offset at pixel (x, y), in pixels, and the cell and bilinear weights it came from.
+inline float2 cw_flow(constant CalibWarpParams& P, constant float* table, float x, float y,
+                      thread uint& i0, thread uint& j0, thread float4& w) {
+    const float u = x / float(P.width - 1) * float(P.grid - 1);
+    const float v = y / float(P.height - 1) * float(P.grid - 1);
+    i0 = min((uint)max(floor(u), 0.0f), P.grid - 2);
+    j0 = min((uint)max(floor(v), 0.0f), P.grid - 2);
+    const float fu = u - float(i0), fv = v - float(j0);
+    w = float4((1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv);
+    const uint k00 = j0 * P.grid + i0;
+    const float2 d = w.x * float2(table[2 * k00], table[2 * k00 + 1])
+                   + w.y * float2(table[2 * (k00 + 1)], table[2 * (k00 + 1) + 1])
+                   + w.z * float2(table[2 * (k00 + P.grid)], table[2 * (k00 + P.grid) + 1])
+                   + w.w * float2(table[2 * (k00 + P.grid + 1)], table[2 * (k00 + P.grid + 1) + 1]);
+    return float2(d.x * P.fx, d.y * P.fy);
+}
+
+inline float cw_catmull(float t, float p0, float p1, float p2, float p3) {
+    return p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
+}
+
+// The warped photo: Catmull-Rom through the table, clamped to its four nearest taps so it does not ring. Where the
+// sample falls outside the photo the render's own value is written, so the pixel costs nothing.
+kernel void calib_warp_forward_kernel(
+    constant uchar* gt [[buffer(0)]],
+    constant float* rendered [[buffer(1)]],
+    constant float* table [[buffer(2)]],
+    constant CalibWarpParams& P [[buffer(3)]],
+    device uchar* warped [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= P.width || gid.y >= P.height) return;
+    uint i0, j0; float4 w;
+    const float2 f = cw_flow(P, table, float(gid.x), float(gid.y), i0, j0, w);
+    const float sx = float(gid.x) + f.x, sy = float(gid.y) + f.y;
+    const uint o = (gid.y * P.width + gid.x) * 3;
+    if (sx < 0 || sy < 0 || sx > float(P.width - 1) || sy > float(P.height - 1)) {
+        for (uint c = 0; c < 3; c++) warped[o + c] = uchar(clamp(rendered[o + c], 0.0f, 1.0f) * 255.0f + 0.5f);
+        return;
+    }
+    const int x1 = (int)floor(sx), y1 = (int)floor(sy);
+    const float tx = sx - float(x1), ty = sy - float(y1);
+    for (uint c = 0; c < 3; c++) {
+        float rows[4];
+        float lo = 1.0f, hi = 0.0f;
+        for (int r = 0; r < 4; r++) {
+            const int yy = clamp(y1 - 1 + r, 0, (int)P.height - 1);
+            float t4[4];
+            for (int q = 0; q < 4; q++) {
+                const int xx = clamp(x1 - 1 + q, 0, (int)P.width - 1);
+                t4[q] = float(gt[(yy * P.width + xx) * 3 + c]) * (1.0f / 255.0f);
+                if ((r == 1 || r == 2) && (q == 1 || q == 2)) { lo = min(lo, t4[q]); hi = max(hi, t4[q]); }
+            }
+            rows[r] = cw_catmull(tx, t4[0], t4[1], t4[2], t4[3]);
+        }
+        const float value = clamp(cw_catmull(ty, rows[0], rows[1], rows[2], rows[3]), lo, hi);
+        warped[o + c] = uchar(value * 255.0f + 0.5f);
+    }
+}
+
+// Each pixel's part of the Gauss-Newton system of the four table points around it: H += w omega J J^T,
+// b += w psi J, J the warped photo's gradient times the focal length, psi the loss gradient in residual units, omega
+// the Charbonnier weight. Lanes of a SIMD group that share a cell are summed first.
+kernel void calib_warp_accumulate_kernel(
+    constant uchar* warped [[buffer(0)]],
+    constant float* rendered [[buffer(1)]],
+    constant float* v_rendered [[buffer(2)]],
+    constant float* table [[buffer(3)]],
+    constant CalibWarpParams& P [[buffer(4)]],
+    device atomic_float* acc [[buffer(5)]],     // grid * grid * 5: Hxx Hxy Hyy bx by
+    uint2 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const bool inside = gid.x < P.width && gid.y < P.height;
+    uint i0 = 0, j0 = 0; float4 w = float4(0);
+    float hxx = 0, hxy = 0, hyy = 0, bx = 0, by = 0;
+    if (inside) {
+        const float2 f = cw_flow(P, table, float(gid.x), float(gid.y), i0, j0, w);
+        const float sx = float(gid.x) + f.x, sy = float(gid.y) + f.y;
+        const bool valid = sx >= 0 && sy >= 0 && sx <= float(P.width - 1) && sy <= float(P.height - 1)
+                        && gid.x > 0 && gid.y > 0 && gid.x + 1 < P.width && gid.y + 1 < P.height;
+        if (valid) {
+            const uint o = (gid.y * P.width + gid.x) * 3;
+            for (uint c = 0; c < 3; c++) {
+                const float gw = float(warped[o + c]) * (1.0f / 255.0f);
+                const float gxp = float(warped[o + 3 + c]), gxm = float(warped[o - 3 + c]);
+                const float gyp = float(warped[o + P.width * 3 + c]), gym = float(warped[o - P.width * 3 + c]);
+                const float2 J = float2(0.5f * (gxp - gxm) * (1.0f / 255.0f) * P.fx, 0.5f * (gyp - gym) * (1.0f / 255.0f) * P.fy);
+                const float e = rendered[o + c] - gw;
+                const float omega = rsqrt(e * e + CW_EPS * CW_EPS);
+                const float psi = v_rendered[o + c] * P.inv_n_scale;
+                hxx += omega * J.x * J.x; hxy += omega * J.x * J.y; hyy += omega * J.y * J.y;
+                bx += psi * J.x; by += psi * J.y;
+            }
+        }
+    }
+    const uint cell = j0 * P.grid + i0;
+    const bool same = inside && simd_all(cell == simd_broadcast(cell, 0)) && simd_all(inside);
+    const uint corners[4] = {cell, cell + 1, cell + P.grid, cell + P.grid + 1};
+    if (same) {
+        for (uint k = 0; k < 4; k++) {
+            const float s0 = simd_sum(w[k] * hxx), s1 = simd_sum(w[k] * hxy), s2 = simd_sum(w[k] * hyy);
+            const float s3 = simd_sum(w[k] * bx), s4 = simd_sum(w[k] * by);
+            if (lane == 0) {
+                device atomic_float* a = acc + corners[k] * 5;
+                atomic_fetch_add_explicit(a + 0, s0, memory_order_relaxed);
+                atomic_fetch_add_explicit(a + 1, s1, memory_order_relaxed);
+                atomic_fetch_add_explicit(a + 2, s2, memory_order_relaxed);
+                atomic_fetch_add_explicit(a + 3, s3, memory_order_relaxed);
+                atomic_fetch_add_explicit(a + 4, s4, memory_order_relaxed);
+            }
+        }
+    } else if (inside) {
+        for (uint k = 0; k < 4; k++) {
+            device atomic_float* a = acc + corners[k] * 5;
+            atomic_fetch_add_explicit(a + 0, w[k] * hxx, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 1, w[k] * hxy, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 2, w[k] * hyy, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 3, w[k] * bx, memory_order_relaxed);
+            atomic_fetch_add_explicit(a + 4, w[k] * by, memory_order_relaxed);
+        }
+    }
+}
+
+// One damped step per table point, in one threadgroup: the lumped Hessian plus damping, a magnitude prior and a
+// neighbour (Laplacian) prior, all relative to the photo's mean curvature; half the step taken, at most 1.5 px.
+kernel void calib_warp_update_kernel(
+    device float* table [[buffer(0)]],
+    constant float* acc [[buffer(1)]],
+    constant CalibWarpParams& P [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]]
+) {
+    threadgroup float old_table[2 * 256];
+    threadgroup float curvature[256];
+    const uint K = P.grid * P.grid;
+    for (uint k = tid; k < K; k += tcount) {
+        old_table[2 * k] = table[2 * k]; old_table[2 * k + 1] = table[2 * k + 1];
+        curvature[k] = 0.5f * (acc[k * 5] + acc[k * 5 + 2]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float s = 0; for (uint k = 0; k < K; k++) s += curvature[k];
+        curvature[255] = s / float(K);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean_c = curvature[255];
+    if (mean_c <= 0) return;
+    const float damping = 0.1f * mean_c, magnitude = 0.01f * mean_c, smooth = 0.05f * mean_c;
+    for (uint k = tid; k < K; k += tcount) {
+        const uint gi = k % P.grid, gj = k / P.grid;
+        const float2 d = float2(old_table[2 * k], old_table[2 * k + 1]);
+        float2 lap = float2(0); float degree = 0;
+        if (gi > 0)          { lap += float2(old_table[2 * (k - 1)], old_table[2 * (k - 1) + 1]) - d; degree += 1; }
+        if (gi + 1 < P.grid) { lap += float2(old_table[2 * (k + 1)], old_table[2 * (k + 1) + 1]) - d; degree += 1; }
+        if (gj > 0)          { lap += float2(old_table[2 * (k - P.grid)], old_table[2 * (k - P.grid) + 1]) - d; degree += 1; }
+        if (gj + 1 < P.grid) { lap += float2(old_table[2 * (k + P.grid)], old_table[2 * (k + P.grid) + 1]) - d; degree += 1; }
+        const float diag = damping + magnitude + smooth * degree;
+        const float a = acc[k * 5] + diag, b = acc[k * 5 + 1], c = acc[k * 5 + 2] + diag;
+        const float2 rhs = float2(acc[k * 5 + 3], acc[k * 5 + 4]) - magnitude * d + smooth * lap;
+        const float det = a * c - b * b;
+        if (det <= 0) continue;
+        float2 step = 0.5f * float2(c * rhs.x - b * rhs.y, a * rhs.y - b * rhs.x) / det;
+        const float px = length(float2(step.x * P.fx, step.y * P.fy));
+        if (px > 1.5f) step *= 1.5f / px;
+        table[2 * k] = d.x + step.x; table[2 * k + 1] = d.y + step.y;
+    }
+}

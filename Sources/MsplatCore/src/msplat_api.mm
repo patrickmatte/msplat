@@ -256,6 +256,7 @@ Trainer::Trainer(Dataset& dataset, const Config& config)
     impl->model->maxSplatSize = config.maxSplatSize;
     if (config.stopSplitAt > 0) impl->model->stopSplitAt = config.stopSplitAt;
     impl->model->randomBackground = config.randomBackground;
+    impl->model->calibWarp = config.calibWarp;
     impl->poses.assign(impl->ds->trainCams.size(), Impl::PoseState());
 
     impl->camIndices.resize(impl->ds->trainCams.size());
@@ -282,7 +283,9 @@ Stats Trainer::step() {
     const bool refinePose = impl->config.refinePoses && impl->currentStep >= impl->config.poseStartStep
         && camIdx < impl->poses.size();
     impl->model->wantPoseGradient = refinePose;
+    impl->model->warpCamera = (int)camIdx;
     impl->model->fullIteration(cam, impl->currentStep, gt, impl->config.ssimWeight);
+    impl->model->warpCamera = -1;
     if (refinePose) {
         float g[6];
         if (msplat_read_pose_gradient(g)) impl->applyPoseGradient(camIdx, g);
@@ -358,6 +361,36 @@ bool Trainer::savePoses(const std::string& path) const {
     f.write(reinterpret_cast<const char*>(&n), sizeof(n));
     for (const auto& cam : impl->ds->trainCams) f.write(reinterpret_cast<const char*>(cam.camToWorld), 16 * sizeof(float));
     return (bool)f;
+}
+
+namespace {
+constexpr uint32_t kCalibWarpMagic = 0x5743534D;   // "MSCW"
+}
+
+bool Trainer::saveCalibWarp(const std::string& path) const {
+    const MTensor& table = impl->model->calibTable;
+    if (!table.defined()) return true;
+    msplat_gpu_sync();
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    const uint32_t header[4] = {kCalibWarpMagic, 1, (uint32_t)impl->ds->trainCams.size(), (uint32_t)Model::kCalibGrid};
+    f.write(reinterpret_cast<const char*>(header), sizeof(header));
+    f.write(reinterpret_cast<const char*>(table.data_ptr()), table.nbytes());
+    return (bool)f;
+}
+
+bool Trainer::loadCalibWarp(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t header[4] = {0, 0, 0, 0};
+    f.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (!f || header[0] != kCalibWarpMagic || header[1] != 1 || header[2] != impl->ds->trainCams.size()
+        || header[3] != (uint32_t)Model::kCalibGrid) return false;
+    MTensor table = gpu_zeros({(int64_t)header[2] * header[3] * header[3] * 2}, DType::Float32);
+    f.read(reinterpret_cast<char*>(table.data_ptr()), table.nbytes());
+    if (!f) return false;
+    impl->model->calibTable = table;
+    return true;
 }
 
 bool Trainer::loadPoses(const std::string& path) {
@@ -687,6 +720,7 @@ static msplat::Config configFromC(MsplatConfig c) {
     cfg.refinePoses = c.refinePoses;
     cfg.poseLearningRate = c.poseLearningRate;
     cfg.poseStartStep = c.poseStartStep;
+    cfg.calibWarp = c.calibWarp;
     memcpy(cfg.bgColor, c.bgColor, sizeof(cfg.bgColor));
     return cfg;
 }
@@ -751,6 +785,14 @@ MsplatEvalMetrics msplat_trainer_evaluate_aligned(MsplatTrainer t, int steps, fl
 
 bool msplat_trainer_save_poses(MsplatTrainer t, const char* path) {
     return static_cast<msplat::Trainer*>(t)->savePoses(std::string(path));
+}
+
+bool msplat_trainer_save_calib_warp(MsplatTrainer t, const char* path) {
+    return static_cast<msplat::Trainer*>(t)->saveCalibWarp(std::string(path));
+}
+
+bool msplat_trainer_load_calib_warp(MsplatTrainer t, const char* path) {
+    return static_cast<msplat::Trainer*>(t)->loadCalibWarp(std::string(path));
 }
 
 bool msplat_trainer_load_poses(MsplatTrainer t, const char* path) {

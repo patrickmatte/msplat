@@ -38,6 +38,7 @@ struct Config {
     bool refinePoses = false;             // adjust each training camera's pose while training
     float poseLearningRate = 0.0005f;     // radians / scene units per update (Adam)
     int poseStartStep = 500;              // pose updates begin once the splats are roughly in place
+    bool calibWarp = false;               // warp each training photo through its own fitted 9x9 table of offsets
     bool randomBackground = false;        // train against a random background colour each step
     float opacityReg = 0;                 // total L1 pull on opacities; 0 = off (0.01-0.03 trims splats)
     float maxAnisotropy = 0;              // longest axis over the middle one a splat may have; 0 = no limit
@@ -145,6 +146,10 @@ public:
     /// must start from the poses the splats were fitted to. Load fails when the view count differs.
     bool savePoses(const std::string& path) const;
     bool loadPoses(const std::string& path);
+    /// Saves / restores the training photos' calibration warp tables, next to a checkpoint. Saving before the warp
+    /// has started writes nothing and succeeds; load fails when the view count or grid differs.
+    bool saveCalibWarp(const std::string& path) const;
+    bool loadCalibWarp(const std::string& path);
     /// Like `evaluate`, after `steps` pose-only updates of each held-out camera. Disturbs the optimiser state.
     EvalMetrics evaluateAligned(int steps, float learningRate);
 

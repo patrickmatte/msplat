@@ -53,6 +53,8 @@ typedef struct {
     bool refinePoses;
     float poseLearningRate;
     int poseStartStep;
+    /// Warp each training photo through its own fitted table, so its small calibration errors stop blurring the scene.
+    bool calibWarp;
     float bgColor[3];
 } MsplatConfig;
 
@@ -87,6 +89,7 @@ static inline MsplatConfig msplat_default_config(void) {
     c.refinePoses = false;
     c.poseLearningRate = 0.0005f;
     c.poseStartStep = 500;
+    c.calibWarp = false;
     c.bgColor[0] = 0.6130f; c.bgColor[1] = 0.0101f; c.bgColor[2] = 0.3984f;
     return c;
 }
@@ -144,6 +147,8 @@ MsplatEvalMetrics msplat_trainer_evaluate(MsplatTrainer t);
 MsplatEvalMetrics msplat_trainer_evaluate_aligned(MsplatTrainer t, int steps, float learningRate);
 bool msplat_trainer_save_poses(MsplatTrainer t, const char* path);
 bool msplat_trainer_load_poses(MsplatTrainer t, const char* path);
+bool msplat_trainer_save_calib_warp(MsplatTrainer t, const char* path);
+bool msplat_trainer_load_calib_warp(MsplatTrainer t, const char* path);
 MsplatPixelBuffer msplat_trainer_render(MsplatTrainer t, int cameraIndex, bool useTest);
 MsplatPixelBuffer msplat_trainer_render_pose(MsplatTrainer t, const float camToWorld[16], int refCameraIndex);
 

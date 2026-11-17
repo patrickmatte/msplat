@@ -72,6 +72,9 @@ void msplat_request_pose_gradient(bool on, const float pivot[3]);
 /// Waits for the GPU and returns [shift xyz, rotation xyz] of that gradient; false when none was computed.
 bool msplat_read_pose_gradient(float out[6]);
 void msplat_set_background_offset(size_t bytes);
+// The next training step warps its photo through `table` (cameras x grid x grid x 2 floats, offsets in units of the
+// focal length) at camera `camera`, and fits that camera's rows; off = no warp.
+void msplat_set_calib_warp(bool on, MTensor* table, int camera, int grid);
 void msplat_set_subject_region(const float centre[3], float radius, float insideScale, float outsideScale);
 
 int msplat_densify(

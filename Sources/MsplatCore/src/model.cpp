@@ -787,6 +787,13 @@ void Model::fullIteration(Camera& cam, int step, MTensor &gt, float ssimWeight){
     }
 
     msplat_request_pose_gradient(wantPoseGradient, s.cam_pos);
+    // Each training photo warped through its own table, fitted as it trains: the camera's small calibration errors
+    // (focus breathing, rolling shutter, a pose a little off) stop blurring the scene. Off for the first steps, while
+    // the splats are far from the photos.
+    const bool warpThis = calibWarp && warpCamera >= 0 && warpCamera < numCameras && step >= calibWarpStart;
+    if (warpThis && !calibTable.defined())
+        calibTable = gpu_zeros({(int64_t)numCameras * kCalibGrid * kCalibGrid * 2}, DType::Float32);
+    msplat_set_calib_warp(warpThis, &calibTable, warpCamera, kCalibGrid);
 
     auto [r, loss] = msplat_train_step(
         numPoints, means, scales, 1.0f,
@@ -802,6 +809,7 @@ void Model::fullIteration(Camera& cam, int step, MTensor &gt, float ssimWeight){
         visCounts, xysGradNorm, max2DSize, invMaxDim);
     msplat_set_background_offset(0);
     msplat_request_pose_gradient(false, s.cam_pos);
+    msplat_set_calib_warp(false, nullptr, 0, kCalibGrid);
 
     radii = r;
 }
