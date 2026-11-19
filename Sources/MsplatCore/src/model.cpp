@@ -290,17 +290,21 @@ static void logFootprint(int step, int splats, int capacity) {
 }
 #endif
 
+// What stepping up to a larger image costs, per extra pixel. On a phone, 960x720 to 1920x1440 took 1092 to 1100 MB (about
+// 530 bytes a pixel) in four runs of 792k to 1.18M splats with the photo warp, whatever the splat count. It was 650,
+// measured on an older build (+1.3 GB), where a run reached 3357 MB of the 3376 MB limit and was killed by the first
+// preview render; with 650 the guard below stopped a 1.5M-limit run at 1.2M splats with 900 MB still free at its peak.
+static constexpr int64_t kBytesPerExtraPixel = 560;
+
 void Model::afterTrain(int step){
     if (!radii.defined()) return;
 
-    // Stepping up to a larger image costs about 650 bytes per extra pixel (+1.3 GB from 960x720 to 1920x1440). A phone
-    // run reached 3357 MB of the 3376 MB limit this way and was killed by the first preview render. Without the room
-    // for it, the run finishes at the size it is at: a little less sharp, but it finishes.
+    // Without the room for a larger image, the run finishes at the size it is at: a little less sharp, but it finishes.
     {
         const int now = getDownscaleFactor(step), next = getDownscaleFactor(step + 1);
         if (next < now && fullPixels > 0) {
             const int64_t extraPixels = fullPixels / ((int64_t)next * next) - fullPixels / ((int64_t)now * now);
-            const int64_t needed = extraPixels * 650 + 150LL * 1024 * 1024;
+            const int64_t needed = extraPixels * kBytesPerExtraPixel + 150LL * 1024 * 1024;
             const int64_t available = availableMemory(step, num_active, 14 + featuresRest_buf.stride0(), (int64_t)lastWidth * lastHeight);
             if (available < needed) {
                 holdDownscale = now;
@@ -321,7 +325,7 @@ void Model::afterTrain(int step){
         // Training will still step up to larger images (and a preview render needs room too): keep what that takes
         // free. Blocked growth does not end densification: rounds that fit in the buffers already allocated still run.
         const int64_t currentPixels = (int64_t)lastWidth * lastHeight;
-        const int64_t resolutionReserve = std::max<int64_t>(fullPixels - currentPixels, 0) * 650 + fullPixels * 50;
+        const int64_t resolutionReserve = std::max<int64_t>(fullPixels - currentPixels, 0) * kBytesPerExtraPixel + fullPixels * 50;
         if (doDensification && !memoryStopped && availableMemory(step, num_active, 14 + featuresRest_buf.stride0(), currentPixels) < 250LL * 1024 * 1024 + resolutionReserve) {
             memoryStopped = true;
             fprintf(stderr, "[mem] the splat buffers stop growing at %d splats: %lld MB available, %lld MB kept for larger images\n", num_active,
