@@ -290,11 +290,12 @@ static void logFootprint(int step, int splats, int capacity) {
 }
 #endif
 
-// What stepping up to a larger image costs, per extra pixel. On a phone, 960x720 to 1920x1440 took 1092 to 1100 MB (about
-// 530 bytes a pixel) in four runs of 792k to 1.18M splats with the photo warp, whatever the splat count. It was 650,
-// measured on an older build (+1.3 GB), where a run reached 3357 MB of the 3376 MB limit and was killed by the first
-// preview render; with 650 the guard below stopped a 1.5M-limit run at 1.2M splats with 900 MB still free at its peak.
-static constexpr int64_t kBytesPerExtraPixel = 560;
+// What stepping up to a larger image costs, per extra pixel. On a phone, 960x720 to 1920x1440 took 929 MB (about 448 bytes
+// a pixel) with 1.43M splats and the photo warp, since the SSIM loss keeps 9 floats a pixel instead of 30; 1092 to
+// 1100 MB before that, in four runs of 792k to 1.18M splats, whatever the splat count. It was 650, measured on an older
+// build (+1.3 GB), where a run reached 3357 MB of the 3376 MB limit and was killed by the first preview render; with 650
+// the guard below stopped a 1.5M-limit run at 1.2M splats with 900 MB still free at its peak.
+static constexpr int64_t kBytesPerExtraPixel = 470;
 
 void Model::afterTrain(int step){
     if (!radii.defined()) return;

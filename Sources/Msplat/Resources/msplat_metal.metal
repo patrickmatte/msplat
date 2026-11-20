@@ -996,21 +996,12 @@ kernel void rasterize_backward_kernel(
         // process gaussians in the current batch for this pixel
         // 0 index is the furthest back gaussian in the batch
         for (int t = max(0,batch_end - warp_bin_final); t < batch_size; ++t) {
-            // Broadcast batch data from lane 0 → all lanes in SIMD group.
-            // All threads read the same index t, so one threadgroup read +
-            // simd_broadcast replaces 32 redundant threadgroup reads.
-            float3 b_conic, b_xy_opac, b_rgb;
-            int32_t b_id;
-            if (wr == 0) {
-                b_conic = conic_batch[t];
-                b_xy_opac = xy_opacity_batch[t];
-                b_rgb = rgbs_batch[t];
-                b_id = id_batch[t];
-            }
-            b_conic = simd_broadcast(b_conic, 0);
-            b_xy_opac = simd_broadcast(b_xy_opac, 0);
-            b_rgb = simd_broadcast(b_rgb, 0);
-            b_id = simd_broadcast(b_id, 0);
+            // Every lane reads the same entry: one threadgroup read, served to the whole SIMD group. Reading it on
+            // lane 0 and broadcasting the 10 values made this kernel about 10% slower (Mac, 1.43M splats at 1920 px).
+            const float3 b_conic = conic_batch[t];
+            const float3 b_xy_opac = xy_opacity_batch[t];
+            const float3 b_rgb = rgbs_batch[t];
+            const int32_t b_id = id_batch[t];
 
             int valid = inside;
             if (batch_end - t > bin_final) {
@@ -3108,9 +3099,15 @@ kernel void rasterize_backward_chunked_kernel(
 }
 
 // ============================================================================
-// Separable SSIM loss kernels (v29)
-// Decompose 11×11 2D Gaussian convolution into 1D horizontal + vertical passes.
-// Reduces per-pixel work from O(121) to O(22).
+// SSIM loss, in two passes. The forward pass computes each pixel's five local statistics (the 11x11 Gaussian as a
+// horizontal then a vertical 11-tap pass, in threadgroup memory), its SSIM and L1, and the three derivative fields
+// the backward convolves, written once per pixel and channel (9 floats a pixel). The backward pass convolves those
+// fields with the same Gaussian, horizontally then vertically in threadgroup memory, into the gradient of the render.
+// Windows centred outside the image are not part of the loss, so their fields are zero. Both load their tiles with
+// all 256 threads, so they are dispatched in whole 16x16 groups.
+// Against the three passes before (15 floats a pixel written and read back twice, and the vertical statistics
+// recomputed over a 26-pixel-wide band): about half the time and 232 MB less memory at 1920x1440 on a Mac; and the
+// old passes leaked gradient into the 5 pixels next to the left and right edges, from windows centred outside.
 // ============================================================================
 
 // 1D Gaussian window (sigma=1.5, size=11) — matches ssim.cpp:gaussian(1.5f)
@@ -3126,420 +3123,169 @@ constant float GAUSS_1D[11] = {
 // Ground-truth images are stored as 8-bit RGB to save memory; expand to [0,1].
 inline float load_gt(constant uchar* gt, int idx) { return float(gt[idx]) * (1.0f / 255.0f); }
 
-// Forward pass 1: horizontal convolution of rendered and gt.
-// For each pixel, computes 5 horizontal partial sums per channel:
-//   h_mu_x, h_mu_y, h_sq_x, h_sq_y, h_cross_xy
-// Output: ssim_h_buf (H, W, 15) — 5 values × 3 channels
-kernel void ssim_h_fwd_kernel(
-    constant float* rendered,       // (H, W, 3) HWC
-    constant uchar* gt,             // (H, W, 3) HWC
-    constant uint2& img_size,       // (W, H)
-    device float* ssim_h_buf,       // (H, W, 15)
-    uint2 gid [[thread_position_in_grid]],
-    uint2 lid [[thread_position_in_threadgroup]],
-    uint tr [[thread_index_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint W = img_size.x;
-    const uint H = img_size.y;
-    const uint px = gid.x;
-    const uint py = gid.y;
-    const int base_gx = (int)(tgid.x * SSIM_TG) - SSIM_HALF_WIN;
-    const int base_gy = (int)(tgid.y * SSIM_TG);
-    constexpr uint TILE_W = SSIM_TG + 2 * SSIM_HALF_WIN;  // 26
-    constexpr uint TILE_PIXELS = SSIM_TG * TILE_W;         // 416
-
-    // Load all 3 channels at once: 6 × 16×26 × 4B = 9.75KB shared memory
-    threadgroup float tg_gt[3][SSIM_TG][TILE_W];
-    threadgroup float tg_rd[3][SSIM_TG][TILE_W];
-
-    for (uint c = 0; c < 3; c++) {
-        for (uint i = tr; i < TILE_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint sy = i / TILE_W;
-            uint sx = i % TILE_W;
-            int gy = base_gy + (int)sy;
-            int gx = base_gx + (int)sx;
-            float gv = 0.0f, rv = 0.0f;
-            if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
-                uint idx = (gy * W + gx) * 3 + c;
-                gv = load_gt(gt, idx);
-                rv = rendered[idx];
-            }
-            tg_gt[c][sy][sx] = gv;
-            tg_rd[c][sy][sx] = rv;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (px < W && py < H) {
-        for (uint c = 0; c < 3; c++) {
-            float mu_x = 0, mu_y = 0, sq_x = 0, sq_y = 0, cross_xy = 0;
-            for (uint dx = 0; dx < SSIM_WIN; dx++) {
-                float w = GAUSS_1D[dx];
-                float gv = tg_gt[c][lid.y][lid.x + dx];
-                float rv = tg_rd[c][lid.y][lid.x + dx];
-                mu_x += w * gv;
-                mu_y += w * rv;
-                sq_x += w * gv * gv;
-                sq_y += w * rv * rv;
-                cross_xy += w * gv * rv;
-            }
-            uint out = (py * W + px) * 15 + c * 5;
-            ssim_h_buf[out + 0] = mu_x;
-            ssim_h_buf[out + 1] = mu_y;
-            ssim_h_buf[out + 2] = sq_x;
-            ssim_h_buf[out + 3] = sq_y;
-            ssim_h_buf[out + 4] = cross_xy;
-        }
-    }
-}
-
-// Forward pass 2: vertical convolution + SSIM/L1 computation + loss reduction.
-// Reads ssim_h_buf, processes 1 channel at a time for occupancy.
-// Output: intermediates (H, W, 15) — same format as fused_loss_forward_kernel
-kernel void ssim_v_fwd_kernel(
-    constant float* rendered,       // (H, W, 3) for L1
-    constant uchar* gt,             // (H, W, 3) for L1
-    constant float* ssim_h_buf,     // (H, W, 15)
+kernel void ssim_fwd_kernel(
+    constant float* rendered,       // (H, W, 3)
+    constant uchar* gt,             // (H, W, 3)
     constant uint2& img_size,       // (W, H)
     constant float& ssim_weight,
-    device float* intermediates,    // (H, W, 15)
+    device float* deriv,            // (H, W, 9): f1, f2, f3 per channel
     device atomic_float* loss_sum,
     uint2 gid [[thread_position_in_grid]],
     uint2 lid [[thread_position_in_threadgroup]],
     uint tr [[thread_index_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tg_size [[threads_per_threadgroup]]
-) {
-    const uint W = img_size.x;
-    const uint H = img_size.y;
-    const uint px = gid.x;
-    const uint py = gid.y;
-    const int base_gx = (int)(tgid.x * SSIM_TG);
-    const int base_gy = (int)(tgid.y * SSIM_TG) - SSIM_HALF_WIN;
-    constexpr uint TILE_H = SSIM_TG + 2 * SSIM_HALF_WIN;  // 26
-    constexpr uint TILE_PIXELS = TILE_H * SSIM_TG;         // 416
-
-    // Load all 3 channels at once: 3 × 26×16×5 × 4B = 24.96KB shared memory
-    threadgroup float tg_hp[3][TILE_H][SSIM_TG][5];
-
-    for (uint c = 0; c < 3; c++) {
-        for (uint i = tr; i < TILE_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint sy = i / SSIM_TG;
-            uint sx = i % SSIM_TG;
-            int gy = base_gy + (int)sy;
-            int gx = base_gx + (int)sx;
-            if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
-                uint hp = (gy * W + gx) * 15 + c * 5;
-                for (uint f = 0; f < 5; f++) tg_hp[c][sy][sx][f] = ssim_h_buf[hp + f];
-            } else {
-                for (uint f = 0; f < 5; f++) tg_hp[c][sy][sx][f] = 0.0f;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float ssim_sum = 0.0f;
-    float l1_sum = 0.0f;
-
-    if (px < W && py < H) {
-        for (uint c = 0; c < 3; c++) {
-            float mu_x = 0, mu_y = 0, sq_x = 0, sq_y = 0, cross_xy = 0;
-            for (uint dy = 0; dy < SSIM_WIN; dy++) {
-                float w = GAUSS_1D[dy];
-                mu_x     += w * tg_hp[c][lid.y + dy][lid.x][0];
-                mu_y     += w * tg_hp[c][lid.y + dy][lid.x][1];
-                sq_x     += w * tg_hp[c][lid.y + dy][lid.x][2];
-                sq_y     += w * tg_hp[c][lid.y + dy][lid.x][3];
-                cross_xy += w * tg_hp[c][lid.y + dy][lid.x][4];
-            }
-
-            float sigma_x_sq = sq_x - mu_x * mu_x;
-            float sigma_y_sq = sq_y - mu_y * mu_y;
-            float sigma_xy = cross_xy - mu_x * mu_y;
-
-            // Store intermediates (same format as fused_loss_forward_kernel)
-            uint iidx = (py * W + px) * 15 + c * 5;
-            intermediates[iidx + 0] = mu_x;
-            intermediates[iidx + 1] = mu_y;
-            intermediates[iidx + 2] = sigma_x_sq;
-            intermediates[iidx + 3] = sigma_y_sq;
-            intermediates[iidx + 4] = sigma_xy;
-
-            // SSIM for this channel
-            float A  = 2.0f * mu_x * mu_y + SSIM_C1;
-            float B  = 2.0f * sigma_xy + SSIM_C2;
-            float Cd = mu_x * mu_x + mu_y * mu_y + SSIM_C1;
-            float D  = sigma_x_sq + sigma_y_sq + SSIM_C2;
-            ssim_sum += (A * B) / (Cd * D);
-
-            // L1 for this channel
-            float gt_v  = load_gt(gt, (py * W + px) * 3 + c);
-            float rd_v  = rendered[(py * W + px) * 3 + c];
-            l1_sum += fabs(gt_v - rd_v);
-        }
-    }
-
-    // Pixel loss
-    float pixel_loss = 0.0f;
-    if (px < W && py < H) {
-        pixel_loss = ssim_weight * (1.0f - ssim_sum / 3.0f) + (1.0f - ssim_weight) * l1_sum / 3.0f;
-    }
-
-    // Threadgroup reduction → atomic add to loss_sum
-    threadgroup float tg_sum[256];
-    tg_sum[tr] = pixel_loss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tg_total = tg_size.x * tg_size.y;
-    for (uint s = tg_total / 2; s > 0; s >>= 1) {
-        if (tr < s) tg_sum[tr] += tg_sum[tr + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tr == 0) {
-        atomic_fetch_add_explicit(loss_sum, tg_sum[0], memory_order_relaxed);
-    }
-}
-
-// Fused V-forward + H-backward: recomputes SSIM stats from ssim_h_buf (V conv),
-// computes loss + derivative fields, then H convs derivatives to output buffer.
-// Eliminates loss_intermediates round-trip (130 MB/iter bandwidth saved).
-kernel void ssim_fused_v_fwd_h_bwd_kernel(
-    constant float* rendered, constant uchar* gt,
-    constant float* ssim_h_buf, constant uint2& img_size,
-    constant float& ssim_weight, constant float& inv_n,
-    device float* deriv_h_buf, device atomic_float* loss_sum,
-    uint2 gid [[thread_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]],
-    uint tr [[thread_index_in_threadgroup]], uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tg_size [[threads_per_threadgroup]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     const uint W = img_size.x, H = img_size.y;
-    const uint px = gid.x, py = gid.y;
-    const int base_gx = (int)(tgid.x * SSIM_TG) - SSIM_HALF_WIN;
-    const int base_gy = (int)(tgid.y * SSIM_TG) - SSIM_HALF_WIN;
-    constexpr uint TILE_DIM = SSIM_TG + 2 * SSIM_HALF_WIN;
-    constexpr uint TILE_PIXELS = TILE_DIM * TILE_DIM;
+    const int bx = (int)(tgid.x * SSIM_TG) - SSIM_HALF_WIN, by = (int)(tgid.y * SSIM_TG) - SSIM_HALF_WIN;
+    constexpr uint T = SSIM_TG + 2 * SSIM_HALF_WIN;     // 26
+    threadgroup float tg_x[T][T];                        // photo, one channel
+    threadgroup float tg_y[T][T];                        // render, one channel
+    threadgroup float tg_h[5][T][SSIM_TG];               // horizontal sums of the 26 rows the tile needs
+    const bool inside = gid.x < W && gid.y < H;
+    const uint pix = gid.y * W + gid.x;
     float ssim_sum = 0.0f, l1_sum = 0.0f;
 
     for (uint c = 0; c < 3; c++) {
-        threadgroup float tg_hp[TILE_DIM][TILE_DIM][5];
-        for (uint i = tr; i < TILE_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint sy = i / TILE_DIM, sx = i % TILE_DIM;
-            int gy = base_gy + (int)sy, gx = base_gx + (int)sx;
+        for (uint i = tr; i < T * T; i += SSIM_TG * SSIM_TG) {
+            const uint sy = i / T, sx = i % T;
+            const int gy = by + (int)sy, gx = bx + (int)sx;
+            float xv = 0.0f, yv = 0.0f;
             if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
-                uint hp = (gy * W + gx) * 15 + c * 5;
-                for (uint f = 0; f < 5; f++) tg_hp[sy][sx][f] = ssim_h_buf[hp + f];
-            } else {
-                for (uint f = 0; f < 5; f++) tg_hp[sy][sx][f] = 0.0f;
+                const uint idx = ((uint)gy * W + (uint)gx) * 3 + c;
+                xv = load_gt(gt, idx);
+                yv = rendered[idx];
             }
+            tg_x[sy][sx] = xv;
+            tg_y[sy][sx] = yv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup float tg_f1[SSIM_TG][TILE_DIM], tg_f2[SSIM_TG][TILE_DIM], tg_f3[SSIM_TG][TILE_DIM];
-        constexpr uint DERIV_PIXELS = SSIM_TG * TILE_DIM;
-        for (uint i = tr; i < DERIV_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint dy = i / TILE_DIM, dx = i % TILE_DIM;
-            uint tile_y = dy + SSIM_HALF_WIN;
-            float mu_x=0, mu_y=0, sq_x=0, sq_y=0, cross_xy=0;
+        for (uint i = tr; i < T * SSIM_TG; i += SSIM_TG * SSIM_TG) {
+            const uint sy = i / SSIM_TG, sx = i % SSIM_TG;
+            float m_x = 0.0f, m_y = 0.0f, s_xx = 0.0f, s_yy = 0.0f, s_xy = 0.0f;
             for (uint k = 0; k < SSIM_WIN; k++) {
-                float w = GAUSS_1D[k];
-                mu_x += w*tg_hp[tile_y-SSIM_HALF_WIN+k][dx][0];
-                mu_y += w*tg_hp[tile_y-SSIM_HALF_WIN+k][dx][1];
-                sq_x += w*tg_hp[tile_y-SSIM_HALF_WIN+k][dx][2];
-                sq_y += w*tg_hp[tile_y-SSIM_HALF_WIN+k][dx][3];
-                cross_xy += w*tg_hp[tile_y-SSIM_HALF_WIN+k][dx][4];
+                const float w = GAUSS_1D[k], xv = tg_x[sy][sx + k], yv = tg_y[sy][sx + k];
+                m_x += w * xv;
+                m_y += w * yv;
+                s_xx += w * xv * xv;
+                s_yy += w * yv * yv;
+                s_xy += w * xv * yv;
             }
-            float sigma_x_sq = sq_x - mu_x*mu_x, sigma_y_sq = sq_y - mu_y*mu_y;
-            float sigma_xy = cross_xy - mu_x*mu_y;
-            float A = 2.0f*mu_x*mu_y + SSIM_C1, B = 2.0f*sigma_xy + SSIM_C2;
-            float Cd = mu_x*mu_x + mu_y*mu_y + SSIM_C1, D = sigma_x_sq + sigma_y_sq + SSIM_C2;
-            float iCD = 1.0f / (Cd * D);
-            float dmu = 2.0f*B*(mu_x*Cd - A*mu_y) / (Cd*Cd*D);
-            float dsyq = -A*B*iCD/D, dsxy = 2.0f*A*iCD;
-            tg_f1[dy][dx] = dmu - 2.0f*mu_y*dsyq - mu_x*dsxy;
-            tg_f2[dy][dx] = 2.0f*dsyq;
-            tg_f3[dy][dx] = dsxy;
-            if (dx >= SSIM_HALF_WIN && dx < SSIM_HALF_WIN + SSIM_TG) {
-                int gpx = base_gx + (int)dx, gpy = base_gy + (int)(dy + SSIM_HALF_WIN);
-                if (gpx >= 0 && gpx < (int)W && gpy >= 0 && gpy < (int)H) {
-                    ssim_sum += (A * B) / (Cd * D);
-                    l1_sum += fabs(load_gt(gt, (gpy*W+gpx)*3+c) - rendered[(gpy*W+gpx)*3+c]);
-                }
-            }
+            tg_h[0][sy][sx] = m_x;
+            tg_h[1][sy][sx] = m_y;
+            tg_h[2][sy][sx] = s_xx;
+            tg_h[3][sy][sx] = s_yy;
+            tg_h[4][sy][sx] = s_xy;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (px < W && py < H) {
-            float h1=0, h2=0, h3=0;
-            for (uint dx = 0; dx < SSIM_WIN; dx++) {
-                float w = GAUSS_1D[SSIM_WIN-1-dx];
-                h1 += w*tg_f1[lid.y][lid.x+dx]; h2 += w*tg_f2[lid.y][lid.x+dx]; h3 += w*tg_f3[lid.y][lid.x+dx];
+        if (inside) {
+            float mu_x = 0.0f, mu_y = 0.0f, sq_x = 0.0f, sq_y = 0.0f, cross_xy = 0.0f;
+            for (uint k = 0; k < SSIM_WIN; k++) {
+                const float w = GAUSS_1D[k];
+                mu_x += w * tg_h[0][lid.y + k][lid.x];
+                mu_y += w * tg_h[1][lid.y + k][lid.x];
+                sq_x += w * tg_h[2][lid.y + k][lid.x];
+                sq_y += w * tg_h[3][lid.y + k][lid.x];
+                cross_xy += w * tg_h[4][lid.y + k][lid.x];
             }
-            uint out = (py*W+px)*15 + c*5;
-            deriv_h_buf[out+0]=h1; deriv_h_buf[out+1]=h2; deriv_h_buf[out+2]=h3;
+            const float sigma_x_sq = sq_x - mu_x * mu_x, sigma_y_sq = sq_y - mu_y * mu_y;
+            const float sigma_xy = cross_xy - mu_x * mu_y;
+            const float A = 2.0f * mu_x * mu_y + SSIM_C1, B = 2.0f * sigma_xy + SSIM_C2;
+            const float Cd = mu_x * mu_x + mu_y * mu_y + SSIM_C1, D = sigma_x_sq + sigma_y_sq + SSIM_C2;
+            const float iCD = 1.0f / (Cd * D);
+            ssim_sum += A * B * iCD;
+            const float dmu = 2.0f * B * (mu_x * Cd - A * mu_y) / (Cd * Cd * D);
+            const float dsyq = -A * B * iCD / D, dsxy = 2.0f * A * iCD;
+            deriv[pix * 9 + c * 3 + 0] = dmu - 2.0f * mu_y * dsyq - mu_x * dsxy;
+            deriv[pix * 9 + c * 3 + 1] = 2.0f * dsyq;
+            deriv[pix * 9 + c * 3 + 2] = dsxy;
+            l1_sum += fabs(tg_x[lid.y + SSIM_HALF_WIN][lid.x + SSIM_HALF_WIN] - tg_y[lid.y + SSIM_HALF_WIN][lid.x + SSIM_HALF_WIN]);
         }
+        // The next channel overwrites the tiles.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float pixel_loss = (px < W && py < H) ? ssim_weight*(1.0f-ssim_sum/3.0f) + (1.0f-ssim_weight)*l1_sum/3.0f : 0.0f;
-    threadgroup float tg_sum[256];
-    tg_sum[tr] = pixel_loss;
+    const float pixel_loss = inside ? ssim_weight * (1.0f - ssim_sum / 3.0f) + (1.0f - ssim_weight) * l1_sum / 3.0f : 0.0f;
+    const float group_loss = simd_sum(pixel_loss);
+    threadgroup float tg_sum[SSIM_TG * SSIM_TG / 32];
+    if (simd_is_first()) tg_sum[tr / 32] = group_loss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tg_total = tg_size.x * tg_size.y;
-    for (uint s = tg_total/2; s > 0; s >>= 1) {
-        if (tr < s) tg_sum[tr] += tg_sum[tr+s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tr == 0) atomic_fetch_add_explicit(loss_sum, tg_sum[0], memory_order_relaxed);
-}
-
-// Backward pass 1: compute derivative fields + horizontal convolution.
-// For each pixel, computes F1, F2, F3 from intermediates, then convolves horizontally.
-// Output: ssim_h_buf (H, W, 15) — 3 values per channel at stride 5
-kernel void ssim_h_bwd_kernel(
-    constant float* intermediates,  // (H, W, 15) from forward
-    constant uint2& img_size,       // (W, H)
-    device float* ssim_h_buf,       // (H, W, 15) — reused from forward
-    uint2 gid [[thread_position_in_grid]],
-    uint2 lid [[thread_position_in_threadgroup]],
-    uint tr [[thread_index_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]]
-) {
-    const uint W = img_size.x;
-    const uint H = img_size.y;
-    const uint px = gid.x;
-    const uint py = gid.y;
-    const int base_gx = (int)(tgid.x * SSIM_TG) - SSIM_HALF_WIN;
-    const int base_gy = (int)(tgid.y * SSIM_TG);
-    constexpr uint TILE_W = SSIM_TG + 2 * SSIM_HALF_WIN;  // 26
-    constexpr uint TILE_PIXELS = SSIM_TG * TILE_W;         // 416
-
-    // Compute derivative fields for all 3 channels: 9 × 16×26 × 4B = 14.6KB
-    threadgroup float tg_f1[3][SSIM_TG][TILE_W];
-    threadgroup float tg_f2[3][SSIM_TG][TILE_W];
-    threadgroup float tg_f3[3][SSIM_TG][TILE_W];
-
-    for (uint c = 0; c < 3; c++) {
-        for (uint i = tr; i < TILE_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint sy = i / TILE_W;
-            uint sx = i % TILE_W;
-            int gy = base_gy + (int)sy;
-            int gx = base_gx + (int)sx;
-            float f1 = 0, f2 = 0, f3 = 0;
-            if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
-                uint ii = (gy * W + gx) * 15 + c * 5;
-                float mu_x  = intermediates[ii + 0];
-                float mu_y  = intermediates[ii + 1];
-                float sx_sq = intermediates[ii + 2];
-                float sy_sq = intermediates[ii + 3];
-                float sxy   = intermediates[ii + 4];
-
-                float A   = 2.0f * mu_x * mu_y + SSIM_C1;
-                float B   = 2.0f * sxy + SSIM_C2;
-                float Cd  = mu_x * mu_x + mu_y * mu_y + SSIM_C1;
-                float D   = sx_sq + sy_sq + SSIM_C2;
-                float iCD = 1.0f / (Cd * D);
-
-                float dmu  = 2.0f * B * (mu_x * Cd - A * mu_y) / (Cd * Cd * D);
-                float dsyq = -A * B * iCD / D;
-                float dsxy = 2.0f * A * iCD;
-
-                f1 = dmu - 2.0f * mu_y * dsyq - mu_x * dsxy;
-                f2 = 2.0f * dsyq;
-                f3 = dsxy;
-            }
-            tg_f1[c][sy][sx] = f1;
-            tg_f2[c][sy][sx] = f2;
-            tg_f3[c][sy][sx] = f3;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (px < W && py < H) {
-        for (uint c = 0; c < 3; c++) {
-            float h1 = 0, h2 = 0, h3 = 0;
-            for (uint dx = 0; dx < SSIM_WIN; dx++) {
-                float w = GAUSS_1D[SSIM_WIN - 1 - dx];
-                h1 += w * tg_f1[c][lid.y][lid.x + dx];
-                h2 += w * tg_f2[c][lid.y][lid.x + dx];
-                h3 += w * tg_f3[c][lid.y][lid.x + dx];
-            }
-            uint out = (py * W + px) * 15 + c * 5;
-            ssim_h_buf[out + 0] = h1;
-            ssim_h_buf[out + 1] = h2;
-            ssim_h_buf[out + 2] = h3;
-        }
+    if (tr == 0) {
+        float total = 0.0f;
+        for (uint g = 0; g < SSIM_TG * SSIM_TG / 32; g++) total += tg_sum[g];
+        atomic_fetch_add_explicit(loss_sum, total, memory_order_relaxed);
     }
 }
 
-// Backward pass 2: vertical convolution + combine to produce v_rendered.
-// Output: v_rendered (H, W, 3)
-kernel void ssim_v_bwd_kernel(
+kernel void ssim_bwd_kernel(
     constant float* rendered,       // (H, W, 3)
     constant uchar* gt,             // (H, W, 3)
-    constant float* ssim_h_buf,     // (H, W, 15)
+    constant float* deriv,          // (H, W, 9) from ssim_fwd_kernel
     constant uint2& img_size,       // (W, H)
     constant float& ssim_weight,
-    constant float& inv_n,          // 1.0 / (H * W * 3)
+    constant float& inv_n,          // 1 / (H * W * 3)
     device float* v_rendered,       // (H, W, 3)
     uint2 gid [[thread_position_in_grid]],
     uint2 lid [[thread_position_in_threadgroup]],
     uint tr [[thread_index_in_threadgroup]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    const uint W = img_size.x;
-    const uint H = img_size.y;
-    const uint px = gid.x;
-    const uint py = gid.y;
-    const int base_gx = (int)(tgid.x * SSIM_TG);
-    const int base_gy = (int)(tgid.y * SSIM_TG) - SSIM_HALF_WIN;
-    constexpr uint TILE_H = SSIM_TG + 2 * SSIM_HALF_WIN;  // 26
-    constexpr uint TILE_PIXELS = TILE_H * SSIM_TG;         // 416
-
-    // Load all 3 channels at once: 9 × 26×16 × 4B = 14.6KB
-    threadgroup float tg_h1[3][TILE_H][SSIM_TG];
-    threadgroup float tg_h2[3][TILE_H][SSIM_TG];
-    threadgroup float tg_h3[3][TILE_H][SSIM_TG];
+    const uint W = img_size.x, H = img_size.y;
+    const int bx = (int)(tgid.x * SSIM_TG) - SSIM_HALF_WIN, by = (int)(tgid.y * SSIM_TG) - SSIM_HALF_WIN;
+    constexpr uint T = SSIM_TG + 2 * SSIM_HALF_WIN;     // 26
+    threadgroup float tg_f[3][T][T];                     // the three fields of one channel
+    threadgroup float tg_hf[3][T][SSIM_TG];              // convolved horizontally
+    const bool inside = gid.x < W && gid.y < H;
+    const uint pix = gid.y * W + gid.x;
 
     for (uint c = 0; c < 3; c++) {
-        for (uint i = tr; i < TILE_PIXELS; i += SSIM_TG * SSIM_TG) {
-            uint sy = i / SSIM_TG;
-            uint sx = i % SSIM_TG;
-            int gy = base_gy + (int)sy;
-            int gx = base_gx + (int)sx;
-            float v1 = 0, v2 = 0, v3 = 0;
+        for (uint i = tr; i < T * T; i += SSIM_TG * SSIM_TG) {
+            const uint sy = i / T, sx = i % T;
+            const int gy = by + (int)sy, gx = bx + (int)sx;
+            float f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
             if (gx >= 0 && gx < (int)W && gy >= 0 && gy < (int)H) {
-                uint hp = (gy * W + gx) * 15 + c * 5;
-                v1 = ssim_h_buf[hp + 0];
-                v2 = ssim_h_buf[hp + 1];
-                v3 = ssim_h_buf[hp + 2];
+                const uint d = ((uint)gy * W + (uint)gx) * 9 + c * 3;
+                f1 = deriv[d + 0];
+                f2 = deriv[d + 1];
+                f3 = deriv[d + 2];
             }
-            tg_h1[c][sy][sx] = v1;
-            tg_h2[c][sy][sx] = v2;
-            tg_h3[c][sy][sx] = v3;
+            tg_f[0][sy][sx] = f1;
+            tg_f[1][sy][sx] = f2;
+            tg_f[2][sy][sx] = f3;
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (px < W && py < H) {
-        for (uint c = 0; c < 3; c++) {
-            float conv_f1 = 0, conv_f2 = 0, conv_f3 = 0;
-            for (uint dy = 0; dy < SSIM_WIN; dy++) {
-                float w = GAUSS_1D[SSIM_WIN - 1 - dy];
-                conv_f1 += w * tg_h1[c][lid.y + dy][lid.x];
-                conv_f2 += w * tg_h2[c][lid.y + dy][lid.x];
-                conv_f3 += w * tg_h3[c][lid.y + dy][lid.x];
+        for (uint i = tr; i < T * SSIM_TG; i += SSIM_TG * SSIM_TG) {
+            const uint sy = i / SSIM_TG, sx = i % SSIM_TG;
+            float h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
+            for (uint k = 0; k < SSIM_WIN; k++) {
+                const float w = GAUSS_1D[SSIM_WIN - 1 - k];
+                h1 += w * tg_f[0][sy][sx + k];
+                h2 += w * tg_f[1][sy][sx + k];
+                h3 += w * tg_f[2][sy][sx + k];
             }
-
-            float rend_val = rendered[(py * W + px) * 3 + c];
-            float gt_val = load_gt(gt, (py * W + px) * 3 + c);
-
-            float v_ssim = conv_f1 + rend_val * conv_f2 + gt_val * conv_f3;
-            float v_l1 = (gt_val > rend_val) ? -1.0f : ((gt_val < rend_val) ? 1.0f : 0.0f);
-
-            v_rendered[(py * W + px) * 3 + c] = inv_n * (
-                -ssim_weight * v_ssim + (1.0f - ssim_weight) * v_l1
-            );
+            tg_hf[0][sy][sx] = h1;
+            tg_hf[1][sy][sx] = h2;
+            tg_hf[2][sy][sx] = h3;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (inside) {
+            float conv_f1 = 0.0f, conv_f2 = 0.0f, conv_f3 = 0.0f;
+            for (uint k = 0; k < SSIM_WIN; k++) {
+                const float w = GAUSS_1D[SSIM_WIN - 1 - k];
+                conv_f1 += w * tg_hf[0][lid.y + k][lid.x];
+                conv_f2 += w * tg_hf[1][lid.y + k][lid.x];
+                conv_f3 += w * tg_hf[2][lid.y + k][lid.x];
+            }
+            const float rend_val = rendered[pix * 3 + c];
+            const float gt_val = load_gt(gt, pix * 3 + c);
+            const float v_ssim = conv_f1 + rend_val * conv_f2 + gt_val * conv_f3;
+            const float v_l1 = (gt_val > rend_val) ? -1.0f : ((gt_val < rend_val) ? 1.0f : 0.0f);
+            v_rendered[pix * 3 + c] = inv_n * (-ssim_weight * v_ssim + (1.0f - ssim_weight) * v_l1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

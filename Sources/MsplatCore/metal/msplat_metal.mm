@@ -157,10 +157,8 @@ struct MetalContext {
     id<MTLComputePipelineState> rasterize_backward_chunked_kernel_cpso;
     id<MTLComputePipelineState> rasterize_backward_kernel_cpso;
     // Separable SSIM loss kernels
-    id<MTLComputePipelineState> ssim_h_fwd_kernel_cpso;
-    id<MTLComputePipelineState> ssim_v_fwd_kernel_cpso;
-    id<MTLComputePipelineState> ssim_fused_v_fwd_h_bwd_kernel_cpso;
-    id<MTLComputePipelineState> ssim_v_bwd_kernel_cpso;
+    id<MTLComputePipelineState> ssim_fwd_kernel_cpso;
+    id<MTLComputePipelineState> ssim_bwd_kernel_cpso;
     id<MTLComputePipelineState> calib_warp_forward_kernel_cpso, calib_warp_accumulate_kernel_cpso, calib_warp_update_kernel_cpso;
     id<MTLComputePipelineState> pose_grad_reduce_kernel_cpso;
     // Backward pipeline kernels
@@ -262,10 +260,8 @@ MetalContext* init_msplat_metal_context() {
     ctx->rasterize_backward_chunked_kernel_cpso   = load(@"rasterize_backward_chunked_kernel");
     ctx->rasterize_backward_kernel_cpso           = load(@"rasterize_backward_kernel");
     // Separable SSIM loss
-    ctx->ssim_h_fwd_kernel_cpso                   = load(@"ssim_h_fwd_kernel");
-    ctx->ssim_v_fwd_kernel_cpso                   = load(@"ssim_v_fwd_kernel");
-    ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso       = load(@"ssim_fused_v_fwd_h_bwd_kernel");
-    ctx->ssim_v_bwd_kernel_cpso                   = load(@"ssim_v_bwd_kernel");
+    ctx->ssim_fwd_kernel_cpso                     = load(@"ssim_fwd_kernel");
+    ctx->ssim_bwd_kernel_cpso                     = load(@"ssim_bwd_kernel");
     ctx->calib_warp_forward_kernel_cpso           = load(@"calib_warp_forward_kernel");
     ctx->calib_warp_accumulate_kernel_cpso        = load(@"calib_warp_accumulate_kernel");
     ctx->calib_warp_update_kernel_cpso            = load(@"calib_warp_update_kernel");
@@ -385,8 +381,7 @@ struct FusedTensorCache {
     MTensor gaussian_ids;
     MTensor packed_xy_opac, packed_conic, packed_rgb;
     MTensor out_img, final_Ts, final_idx;
-    MTensor loss_intermediates;
-    MTensor ssim_h_buf;
+    MTensor ssim_deriv;   // the SSIM loss's derivative fields, 9 floats a pixel (ssim_fwd_kernel)
     MTensor tile_bins, loss_sum;
     // Calibration warp: the warped photo, and the Gauss-Newton sums of the table points.
     MTensor cw_warped, cw_acc;
@@ -444,8 +439,7 @@ struct FusedTensorCache {
             out_img = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
             final_Ts = mtensor_empty(dev, {ih, iw}, DType::Float32);
             final_idx = mtensor_empty(dev, {ih, iw}, DType::Int32);
-            loss_intermediates = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 15}, DType::Float32);
-            ssim_h_buf = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 15}, DType::Float32);
+            ssim_deriv = mtensor_empty(dev, {(int64_t)ih, (int64_t)iw, 9}, DType::Float32);
             v_rendered = mtensor_empty(dev, {ih, iw, 3}, DType::Float32);
         }
         if (nt != num_tiles) {
@@ -562,7 +556,6 @@ static void forward_pipeline(
     MTensor &out_img = g_tcache.out_img;
     MTensor &final_Ts = g_tcache.final_Ts;
     MTensor &final_idx = g_tcache.final_idx;
-    MTensor &loss_intermediates = g_tcache.loss_intermediates;
 
     auto loss_img_size = std::make_shared<std::array<uint32_t, 2>>(std::array<uint32_t, 2>{img_width, img_height});
 
@@ -719,27 +712,12 @@ static void forward_pipeline(
     };
 
     auto encode_loss_fwd = [&](id<MTLComputeCommandEncoder> enc) {
-        // Separable SSIM forward: H conv → barrier → V conv + SSIM + reduction
-        MTLSize grid = MTLSizeMake(img_width, img_height, 1);
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-
-        // Pass 1: horizontal convolution
-        [enc setComputePipelineState:ctx->ssim_h_fwd_kernel_cpso];
+        // The SSIM loss's forward pass (its derivative fields are written too); whole 16x16 groups, as it needs.
+        [enc setComputePipelineState:ctx->ssim_fwd_kernel_cpso];
         ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:2];
-        ENC_BUF(enc, g_tcache.ssim_h_buf, 3);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-        // Pass 2: vertical convolution + SSIM/L1 + loss reduction
-        [enc setComputePipelineState:ctx->ssim_v_fwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, gt, 1);
-        ENC_BUF(enc, g_tcache.ssim_h_buf, 2);
-        [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
-        ENC_SCALAR(enc, ssim_weight, 4);
-        ENC_BUF(enc, loss_intermediates, 5); ENC_BUF(enc, loss_sum, 6);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        ENC_SCALAR(enc, ssim_weight, 3); ENC_BUF(enc, g_tcache.ssim_deriv, 4); ENC_BUF(enc, loss_sum, 5);
+        [enc dispatchThreadgroups:MTLSizeMake((img_width + 15) / 16, (img_height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     };
 
     // Zero cached buffers will be done inside the command encoder via blit.
@@ -887,7 +865,6 @@ std::tuple<MTensor, float> msplat_train_step(
     MTensor &out_img = g_tcache.out_img;
     MTensor &final_Ts = g_tcache.final_Ts;
     MTensor &final_idx = g_tcache.final_idx;
-    MTensor &loss_intermediates = g_tcache.loss_intermediates;
 
     MTensor &v_rendered = g_tcache.v_rendered;
     MTensor &v_xy = g_tcache.v_xy;
@@ -1053,37 +1030,23 @@ std::tuple<MTensor, float> msplat_train_step(
         }
     };
 
-    // Fused loss: ssim_h_fwd → fused_v_fwd_h_bwd → ssim_v_bwd
-    // Eliminates loss_intermediates round-trip (130 MB/iter bandwidth saved).
+    // The loss (L1 and SSIM) and its gradient on the render, in two passes (see ssim_fwd_kernel in the shader).
     // The photo the loss reads: the warped copy when the calibration warp is on.
     g_loss_gt = &gt;
     auto encode_loss_fwd_bwd = [&](id<MTLComputeCommandEncoder> enc) {
-        MTLSize grid = MTLSizeMake(img_width, img_height, 1);
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        // Pass 1: H conv on images → ssim_h_buf
-        [enc setComputePipelineState:ctx->ssim_h_fwd_kernel_cpso];
+        // Whole 16x16 groups: the kernels load their tiles with all 256 threads.
+        const MTLSize groups = MTLSizeMake((img_width + 15) / 16, (img_height + 15) / 16, 1), tg = MTLSizeMake(16, 16, 1);
+        [enc setComputePipelineState:ctx->ssim_fwd_kernel_cpso];
         ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:2];
-        ENC_BUF(enc, g_tcache.ssim_h_buf, 3);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        ENC_SCALAR(enc, ssim_weight, 3); ENC_BUF(enc, g_tcache.ssim_deriv, 4); ENC_BUF(enc, loss_sum, 5);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Pass 2: Fused V fwd + H bwd
-        [enc setComputePipelineState:ctx->ssim_fused_v_fwd_h_bwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
-        ENC_BUF(enc, g_tcache.ssim_h_buf, 2);
+        [enc setComputePipelineState:ctx->ssim_bwd_kernel_cpso];
+        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1); ENC_BUF(enc, g_tcache.ssim_deriv, 2);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
-        ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5);
-        ENC_BUF(enc, loss_intermediates, 6); ENC_BUF(enc, loss_sum, 7);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        // Pass 3: V bwd
-        [enc setComputePipelineState:ctx->ssim_v_bwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
-        ENC_BUF(enc, loss_intermediates, 2);
-        [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
-        ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5);
-        ENC_BUF(enc, v_rendered, 6);
-        [enc dispatchThreads:grid threadsPerThreadgroup:tg];
+        ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5); ENC_BUF(enc, v_rendered, 6);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
     };
 
     auto encode_rast_bwd = [&](id<MTLComputeCommandEncoder> enc) {
@@ -1332,6 +1295,7 @@ std::tuple<MTensor, float> msplat_train_step(
         });
 
         // Add completion handler to read timestamps after GPU finishes
+        const uint32_t profiled_width = img_width, profiled_height = img_height;
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             @autoreleasepool {
                 NSData *data = [csb resolveCounterRange:NSMakeRange(0, (N_TRAIN_STAGES - 1) * 2)];
@@ -1349,22 +1313,30 @@ std::tuple<MTensor, float> msplat_train_step(
                 }
                 g_stage_report_count++;
 
+                // Each report covers its own 500 steps, with the image size of the last one, so the low-resolution
+                // stages and the full-size one of a run are told apart.
                 if (g_stage_report_count % 500 == 0) {
-                    fprintf(stderr, "\n  === GPU Stage Profile (n=%d) ===\n", g_stage_report_count);
-                    double total_median = 0;
+                    fprintf(stderr, "\n  === GPU Stage Profile (steps %d to %d, %ux%u) ===\n", g_stage_report_count - 499,
+                            g_stage_report_count, profiled_width, profiled_height);
+                    double medians[N_TRAIN_STAGES] = {0}, means[N_TRAIN_STAGES] = {0}, total_median = 0;
                     for (int i = 1; i < N_TRAIN_STAGES; i++) {
                         auto &v = g_stage_times[i];
                         if (v.empty()) continue;
                         auto sorted = v;
                         std::sort(sorted.begin(), sorted.end());
-                        double med = sorted[sorted.size() / 2];
+                        medians[i] = sorted[sorted.size() / 2];
                         double sum = 0;
                         for (auto x : sorted) sum += x;
-                        total_median += med;
-                        fprintf(stderr, "  %-20s median=%.3fms  mean=%.3fms\n",
-                                g_train_stage_names[i], med, sum / sorted.size());
+                        means[i] = sum / sorted.size();
+                        total_median += medians[i];
+                    }
+                    for (int i = 1; i < N_TRAIN_STAGES; i++) {
+                        if (g_stage_times[i].empty()) continue;
+                        fprintf(stderr, "  %-20s median=%.3fms  mean=%.3fms  %4.1f%%\n", g_train_stage_names[i], medians[i],
+                                means[i], 100.0 * medians[i] / std::max(total_median, 1e-9));
                     }
                     fprintf(stderr, "  %-20s %.3fms\n", "TOTAL (sum medians)", total_median);
+                    for (auto &v : g_stage_times) v.clear();
                 }
             }
         }];
