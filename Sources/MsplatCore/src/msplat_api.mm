@@ -257,6 +257,10 @@ Trainer::Trainer(Dataset& dataset, const Config& config)
     if (config.stopSplitAt > 0) impl->model->stopSplitAt = config.stopSplitAt;
     impl->model->randomBackground = config.randomBackground;
     impl->model->calibWarp = config.calibWarp;
+    impl->model->cullAlpha = config.cullOpacity;
+    // After the model set up its optimizer with the defaults; a resumed run gets its own back from the checkpoint.
+    impl->model->setLearningRates(config.meansLearningRate, config.meansLearningRateFinal, config.quatsLearningRate,
+                                  config.featuresDcLearningRate);
     impl->poses.assign(impl->ds->trainCams.size(), Impl::PoseState());
 
     impl->camIndices.resize(impl->ds->trainCams.size());
@@ -721,6 +725,9 @@ static msplat::Config configFromC(MsplatConfig c) {
     cfg.poseLearningRate = c.poseLearningRate;
     cfg.poseStartStep = c.poseStartStep;
     cfg.calibWarp = c.calibWarp;
+    cfg.cullOpacity = c.cullOpacity;
+    cfg.meansLearningRate = c.meansLearningRate; cfg.meansLearningRateFinal = c.meansLearningRateFinal;
+    cfg.quatsLearningRate = c.quatsLearningRate; cfg.featuresDcLearningRate = c.featuresDcLearningRate;
     memcpy(cfg.bgColor, c.bgColor, sizeof(cfg.bgColor));
     return cfg;
 }

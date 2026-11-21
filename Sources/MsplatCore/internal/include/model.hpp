@@ -85,6 +85,10 @@ struct Model{
   /// Warp each training photo through its own table while training, from `calibWarpStart` (msplat_set_calib_warp).
   bool calibWarp = false;
   int calibWarpStart = 1000;
+  /// Densification rounds delete splats fainter than this.
+  float cullAlpha = 0.1f;
+  /// The positions' rate (from, to at the last step), the rotations' and the base colours'.
+  void setLearningRates(float means, float meansFinal, float quats, float featuresDc);
   int warpCamera = -1;   // the training camera of the next step, set by the trainer; -1 for none
   MTensor calibTable;    // training cameras x kCalibGrid x kCalibGrid x 2 offsets, in units of the focal length
   static constexpr int kCalibGrid = 9;

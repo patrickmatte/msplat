@@ -55,6 +55,10 @@ typedef struct {
     int poseStartStep;
     /// Warp each training photo through its own fitted table, so its small calibration errors stop blurring the scene.
     bool calibWarp;
+    /// Densification rounds delete splats fainter than this.
+    float cullOpacity;
+    /// Learning rates of the positions (from, to at the last step: exponential decay), rotations and base colours.
+    float meansLearningRate, meansLearningRateFinal, quatsLearningRate, featuresDcLearningRate;
     float bgColor[3];
 } MsplatConfig;
 
@@ -90,6 +94,9 @@ static inline MsplatConfig msplat_default_config(void) {
     c.poseLearningRate = 0.0005f;
     c.poseStartStep = 500;
     c.calibWarp = false;
+    c.cullOpacity = 0.1f;
+    c.meansLearningRate = 0.00016f; c.meansLearningRateFinal = 0.0000016f;
+    c.quatsLearningRate = 0.001f; c.featuresDcLearningRate = 0.0025f;
     c.bgColor[0] = 0.6130f; c.bgColor[1] = 0.0101f; c.bgColor[2] = 0.3984f;
     return c;
 }

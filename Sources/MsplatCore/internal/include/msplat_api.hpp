@@ -39,6 +39,9 @@ struct Config {
     float poseLearningRate = 0.0005f;     // radians / scene units per update (Adam)
     int poseStartStep = 500;              // pose updates begin once the splats are roughly in place
     bool calibWarp = false;               // warp each training photo through its own fitted 9x9 table of offsets
+    float cullOpacity = 0.1f;             // densification rounds delete splats fainter than this
+    float meansLearningRate = 0.00016f, meansLearningRateFinal = 0.0000016f;   // exponential decay over the run
+    float quatsLearningRate = 0.001f, featuresDcLearningRate = 0.0025f;
     bool randomBackground = false;        // train against a random background colour each step
     float opacityReg = 0;                 // total L1 pull on opacities; 0 = off (0.01-0.03 trims splats)
     float maxAnisotropy = 0;              // longest axis over the middle one a splat may have; 0 = no limit

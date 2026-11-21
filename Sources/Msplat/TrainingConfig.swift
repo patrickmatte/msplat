@@ -50,6 +50,17 @@ public struct TrainingConfig {
     /// Replaces pose refinement: on a 501-photo bowl room at the High schedule, a shift-tolerant detail match of 0.714
     /// against 0.687 with refinement, for about the same time.
     public var calibWarp: Bool = false
+    /// Densification rounds delete splats fainter than this. 0.02 keeps the faint layers fine texture is made of: on a
+    /// bowl room at 10K steps and 1.5M splats, a chair's fabric in a close view had 72% of Spirula Studio's fine texture
+    /// with it (with the rates below) against 59% at 0.1, and held-out PSNR went from 26.65 to 26.78 dB. With 500k
+    /// splats the far parts of a room lost too much to it.
+    public var cullOpacity: Float = 0.1
+    /// The positions' learning rate, decaying exponentially to `meansLearningRateFinal` at the last step; the
+    /// rotations' and the base colours'. Spirula Studio's 0.000256, 3.2e-6, 0.0015 and 0.005 go with `cullOpacity` 0.02.
+    public var meansLearningRate: Float = 0.00016
+    public var meansLearningRateFinal: Float = 0.0000016
+    public var quatsLearningRate: Float = 0.001
+    public var featuresDcLearningRate: Float = 0.0025
     /// Background color as (R, G, B) in [0, 1]. Default magenta — high contrast
     /// against typical scenes, makes under-reconstructed regions obvious.
     public var bgColor: (Float, Float, Float) = (0.6130, 0.0101, 0.3984)
@@ -88,6 +99,11 @@ public struct TrainingConfig {
         c.poseLearningRate = poseLearningRate
         c.poseStartStep = poseStartStep
         c.calibWarp = calibWarp
+        c.cullOpacity = cullOpacity
+        c.meansLearningRate = meansLearningRate
+        c.meansLearningRateFinal = meansLearningRateFinal
+        c.quatsLearningRate = quatsLearningRate
+        c.featuresDcLearningRate = featuresDcLearningRate
         c.bgColor = (bgColor.0, bgColor.1, bgColor.2)
         return c
     }

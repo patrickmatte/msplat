@@ -171,6 +171,14 @@ void Model::setupOptimizers(){
     refreshViews();
 }
 
+void Model::setLearningRates(float means, float meansFinal, float quats, float featuresDc){
+    means_lr_init = means;
+    means_lr_final = meansFinal;
+    adam_lr[0] = means;
+    adam_lr[2] = quats;
+    adam_lr[3] = featuresDc;
+}
+
 void Model::releaseOptimizers(){
     for (int g = 0; g < N_ADAM_GROUPS; g++) {
         adam_exp_avg[g].reset(); adam_exp_avg_sq[g].reset();
@@ -418,7 +426,7 @@ void Model::afterTrain(int step){
                 int new_count = msplat_densify(
                     num_active, buf_capacity,
                     splitThreshold, densifySizeThresh, splitScreenSize, check_screen,
-                    0.1f, 0.5f, 0.15f, checkHuge ? 1 : 0,
+                    cullAlpha, 0.5f, 0.15f, checkHuge ? 1 : 0,
                     xysGradNorm, visCounts, max2DSize, half_max_dim,
                     means_buf, scales_buf, quats_buf,
                     featuresDc_buf, featuresRest_buf, opacities_buf, fr_stride,
