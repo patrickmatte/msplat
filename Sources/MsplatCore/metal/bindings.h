@@ -75,6 +75,15 @@ void msplat_set_background_offset(size_t bytes);
 // The next training step warps its photo through `table` (cameras x grid x grid x 2 floats, offsets in units of the
 // focal length) at camera `camera`, and fits that camera's rows; off = no warp.
 void msplat_set_calib_warp(bool on, MTensor* table, int camera, int grid);
+// The colour correction (TrainingConfig.colourCorrection): each photo's bilateral grid of nine-number sets is
+// kPpGridW x kPpGridH across the photo and kPpGridD brightness levels; AdaGrad rates for the grids and the whole-photo
+// sets, the grids' smoothness weight, and the photo brightness over which the correction fades out (its highlights).
+constexpr uint32_t kPpGridW = 16, kPpGridH = 16, kPpGridD = 8;
+constexpr float kPpRateGrid = 0.04f, kPpRatePhoto = 0.1f, kPpSmoothness = 10.0f, kPpFadeFrom = 0.7f, kPpFadeTo = 0.9f;
+// The next training step corrects its render by photo `camera`'s whole-photo set in `photos` (count x 9: exposure, then
+// eight chromaticity latents) and then its grid in `grids` (count x kPpGridD x kPpGridH x kPpGridW x 9) before the loss,
+// and fits them (AdaGrad sums in photo_acc and grid_acc); off = no correction.
+void msplat_set_ppisp(bool on, MTensor* photos, MTensor* photo_acc, MTensor* grids, MTensor* grid_acc, int camera, int count);
 void msplat_set_subject_region(const float centre[3], float radius, float insideScale, float outsideScale);
 
 int msplat_densify(

@@ -92,6 +92,14 @@ struct Model{
   int warpCamera = -1;   // the training camera of the next step, set by the trainer; -1 for none
   MTensor calibTable;    // training cameras x kCalibGrid x kCalibGrid x 2 offsets, in units of the focal length
   static constexpr int kCalibGrid = 9;
+  /// Correct each training photo's render for its exposure and colour, whole-photo and locally, fitted while training
+  /// (msplat_set_ppisp), so the phone's changing exposure, white balance and tone mapping stop leaving floaters.
+  bool colourCorrection = false;
+  /// Every training photo's whole-photo set (cameras x 9) and grid of sets (cameras x kPpGridD x kPpGridH x kPpGridW x 9),
+  /// and their AdaGrad sums; made at the first corrected step.
+  MTensor ppPhotos, ppPhotoAcc, ppGrids, ppGridAcc;
+  /// What stepping up to a larger image costs per extra pixel (see kBytesPerExtraPixel), with the correction's images.
+  int64_t bytesPerExtraPixel() const;
   bool randomBackground = false;
   MTensor backgroundRing;   // 256 colours; step n uses slot n % 256
   int backgroundSlot = 0;

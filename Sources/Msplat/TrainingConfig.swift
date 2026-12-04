@@ -50,6 +50,16 @@ public struct TrainingConfig {
     /// Replaces pose refinement: on a 501-photo bowl room at the High schedule, a shift-tolerant detail match of 0.714
     /// against 0.687 with refinement, for about the same time.
     public var calibWarp: Bool = false
+    /// Correct each training photo's render for the photo's exposure and colour before the loss: one exposure and
+    /// colour balance for the whole photo, then a smooth 16x16 grid of them over the photo and eight brightness levels,
+    /// fitted while training (the model after NVIDIA's PPISP, the grid after bilateral guided radiance fields). The phone
+    /// changes exposure, white balance and tone mapping from photo to photo, and without the correction the splats take
+    /// those differences on themselves: faint coloured blobs in empty space that only show from where no photo was taken.
+    /// It fades out over the photos' highlights (70% to 90% brightness), which the phone's tone mapping keeps from
+    /// following its exposure: corrected there, windows turned pink and blue seen from new angles. On a 501-photo bowl room
+    /// at 10K steps and 1.5M splats, the floaters became much fainter with the windows as before, for the same time. About
+    /// 150 KB per training photo, and 24 bytes per pixel of the training image.
+    public var colourCorrection: Bool = false
     /// Densification rounds delete splats fainter than this. 0.02 keeps the faint layers fine texture is made of: on a
     /// bowl room at 10K steps and 1.5M splats, a chair's fabric in a close view had 72% of Spirula Studio's fine texture
     /// with it (with the rates below) against 59% at 0.1, and held-out PSNR went from 26.65 to 26.78 dB. With 500k
@@ -99,6 +109,7 @@ public struct TrainingConfig {
         c.poseLearningRate = poseLearningRate
         c.poseStartStep = poseStartStep
         c.calibWarp = calibWarp
+        c.colourCorrection = colourCorrection
         c.cullOpacity = cullOpacity
         c.meansLearningRate = meansLearningRate
         c.meansLearningRateFinal = meansLearningRateFinal

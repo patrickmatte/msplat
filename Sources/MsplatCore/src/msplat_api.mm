@@ -257,6 +257,7 @@ Trainer::Trainer(Dataset& dataset, const Config& config)
     if (config.stopSplitAt > 0) impl->model->stopSplitAt = config.stopSplitAt;
     impl->model->randomBackground = config.randomBackground;
     impl->model->calibWarp = config.calibWarp;
+    impl->model->colourCorrection = config.colourCorrection;
     impl->model->cullAlpha = config.cullOpacity;
     // After the model set up its optimizer with the defaults; a resumed run gets its own back from the checkpoint.
     impl->model->setLearningRates(config.meansLearningRate, config.meansLearningRateFinal, config.quatsLearningRate,
@@ -369,6 +370,7 @@ bool Trainer::savePoses(const std::string& path) const {
 
 namespace {
 constexpr uint32_t kCalibWarpMagic = 0x5743534D;   // "MSCW"
+constexpr uint32_t kColourCorrectionMagic = 0x4343534D;   // "MSCC"
 }
 
 bool Trainer::saveCalibWarp(const std::string& path) const {
@@ -394,6 +396,36 @@ bool Trainer::loadCalibWarp(const std::string& path) {
     f.read(reinterpret_cast<char*>(table.data_ptr()), table.nbytes());
     if (!f) return false;
     impl->model->calibTable = table;
+    return true;
+}
+
+bool Trainer::saveColourCorrection(const std::string& path) const {
+    const Model& m = *impl->model;
+    if (!m.ppGrids.defined()) return true;
+    msplat_gpu_sync();
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    const uint32_t header[6] = {kColourCorrectionMagic, 1, (uint32_t)impl->ds->trainCams.size(), kPpGridW, kPpGridH, kPpGridD};
+    f.write(reinterpret_cast<const char*>(header), sizeof(header));
+    for (const MTensor* t : {&m.ppPhotos, &m.ppPhotoAcc, &m.ppGrids, &m.ppGridAcc})
+        f.write(reinterpret_cast<const char*>(t->data_ptr()), t->nbytes());
+    return (bool)f;
+}
+
+bool Trainer::loadColourCorrection(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t header[6] = {0, 0, 0, 0, 0, 0};
+    f.read(reinterpret_cast<char*>(header), sizeof(header));
+    if (!f || header[0] != kColourCorrectionMagic || header[1] != 1 || header[2] != impl->ds->trainCams.size()
+        || header[3] != kPpGridW || header[4] != kPpGridH || header[5] != kPpGridD) return false;
+    const int64_t photos = header[2], nodes = (int64_t)kPpGridW * kPpGridH * kPpGridD;
+    MTensor sets[4] = {gpu_zeros({photos * 9}, DType::Float32), gpu_zeros({photos * 9}, DType::Float32),
+                       gpu_zeros({photos * nodes * 9}, DType::Float32), gpu_zeros({photos * nodes * 9}, DType::Float32)};
+    for (MTensor& t : sets) f.read(reinterpret_cast<char*>(t.data_ptr()), t.nbytes());
+    if (!f) return false;
+    Model& m = *impl->model;
+    m.ppPhotos = sets[0]; m.ppPhotoAcc = sets[1]; m.ppGrids = sets[2]; m.ppGridAcc = sets[3];
     return true;
 }
 
@@ -725,6 +757,7 @@ static msplat::Config configFromC(MsplatConfig c) {
     cfg.poseLearningRate = c.poseLearningRate;
     cfg.poseStartStep = c.poseStartStep;
     cfg.calibWarp = c.calibWarp;
+    cfg.colourCorrection = c.colourCorrection;
     cfg.cullOpacity = c.cullOpacity;
     cfg.meansLearningRate = c.meansLearningRate; cfg.meansLearningRateFinal = c.meansLearningRateFinal;
     cfg.quatsLearningRate = c.quatsLearningRate; cfg.featuresDcLearningRate = c.featuresDcLearningRate;
@@ -800,6 +833,14 @@ bool msplat_trainer_save_calib_warp(MsplatTrainer t, const char* path) {
 
 bool msplat_trainer_load_calib_warp(MsplatTrainer t, const char* path) {
     return static_cast<msplat::Trainer*>(t)->loadCalibWarp(std::string(path));
+}
+
+bool msplat_trainer_save_colour_correction(MsplatTrainer t, const char* path) {
+    return static_cast<msplat::Trainer*>(t)->saveColourCorrection(std::string(path));
+}
+
+bool msplat_trainer_load_colour_correction(MsplatTrainer t, const char* path) {
+    return static_cast<msplat::Trainer*>(t)->loadColourCorrection(std::string(path));
 }
 
 bool msplat_trainer_load_poses(MsplatTrainer t, const char* path) {

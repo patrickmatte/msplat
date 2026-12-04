@@ -160,6 +160,8 @@ struct MetalContext {
     id<MTLComputePipelineState> ssim_fwd_kernel_cpso;
     id<MTLComputePipelineState> ssim_bwd_kernel_cpso;
     id<MTLComputePipelineState> calib_warp_forward_kernel_cpso, calib_warp_accumulate_kernel_cpso, calib_warp_update_kernel_cpso;
+    id<MTLComputePipelineState> ppisp_prepare_kernel_cpso, ppisp_forward_kernel_cpso, ppisp_backward_kernel_cpso,
+        ppisp_grid_gradient_kernel_cpso, ppisp_grids_update_kernel_cpso, ppisp_photo_update_kernel_cpso;
     id<MTLComputePipelineState> pose_grad_reduce_kernel_cpso;
     // Backward pipeline kernels
     id<MTLComputePipelineState> project_and_sh_backward_kernel_cpso;
@@ -265,6 +267,12 @@ MetalContext* init_msplat_metal_context() {
     ctx->calib_warp_forward_kernel_cpso           = load(@"calib_warp_forward_kernel");
     ctx->calib_warp_accumulate_kernel_cpso        = load(@"calib_warp_accumulate_kernel");
     ctx->calib_warp_update_kernel_cpso            = load(@"calib_warp_update_kernel");
+    ctx->ppisp_prepare_kernel_cpso                = load(@"ppisp_prepare_kernel");
+    ctx->ppisp_forward_kernel_cpso                = load(@"ppisp_forward_kernel");
+    ctx->ppisp_backward_kernel_cpso               = load(@"ppisp_backward_kernel");
+    ctx->ppisp_grid_gradient_kernel_cpso          = load(@"ppisp_grid_gradient_kernel");
+    ctx->ppisp_grids_update_kernel_cpso           = load(@"ppisp_grids_update_kernel");
+    ctx->ppisp_photo_update_kernel_cpso           = load(@"ppisp_photo_update_kernel");
     ctx->pose_grad_reduce_kernel_cpso             = load(@"pose_grad_reduce_kernel");
     // Backward pipeline
     ctx->project_and_sh_backward_kernel_cpso      = load(@"project_and_sh_backward_kernel");
@@ -365,6 +373,12 @@ static MTensor* g_cw_table = nullptr;
 static int g_cw_camera = 0, g_cw_grid = 9;
 static MTensor* g_loss_gt = nullptr;   // the photo the loss of the step being encoded reads
 struct CalibWarpParams { uint32_t width, height, grid; float fx, fy, inv_n_scale; };
+// The colour correction of the next training step (msplat_set_ppisp): every photo's whole-photo set and grid of sets
+// with their AdaGrad sums, this step's photo and the number of photos. The grid size, rates and fade are the method's.
+static bool g_pp_on = false;
+static MTensor *g_pp_photos = nullptr, *g_pp_photo_acc = nullptr, *g_pp_grids = nullptr, *g_pp_grid_acc = nullptr;
+static int g_pp_camera = 0, g_pp_count = 0;
+struct PpispParams { uint32_t width, height, gw, gh, gd, photos, camera; float lr_grid, lr_photo, tv, fade_lo, fade_hi; };
 
 struct FusedTensorCache {
     int fwd_num_points = 0, img_height = 0, img_width = 0, num_tiles = 0;
@@ -385,6 +399,9 @@ struct FusedTensorCache {
     MTensor tile_bins, loss_sum;
     // Calibration warp: the warped photo, and the Gauss-Newton sums of the table points.
     MTensor cw_warped, cw_acc;
+    // Colour correction: the render after the whole-photo set and after the grid, every node's homography and its
+    // derivatives (the whole photo's last), and this step's gradient sums.
+    MTensor pp_c1, pp_c2, pp_node_H, pp_node_dH, pp_node_grad, pp_photo_grad, pp_grid_grad;
     int cw_height = 0, cw_width = 0, cw_grid = 0;
 
     // Tile-local sorting buffers
@@ -1031,19 +1048,21 @@ std::tuple<MTensor, float> msplat_train_step(
     };
 
     // The loss (L1 and SSIM) and its gradient on the render, in two passes (see ssim_fwd_kernel in the shader).
-    // The photo the loss reads: the warped copy when the calibration warp is on.
+    // The photo the loss reads: the warped copy when the calibration warp is on. The render it reads: the colour-corrected
+    // one when the correction is on (its gradient then goes back through the correction to the render).
     g_loss_gt = &gt;
+    MTensor* loss_render = &out_img;
     auto encode_loss_fwd_bwd = [&](id<MTLComputeCommandEncoder> enc) {
         // Whole 16x16 groups: the kernels load their tiles with all 256 threads.
         const MTLSize groups = MTLSizeMake((img_width + 15) / 16, (img_height + 15) / 16, 1), tg = MTLSizeMake(16, 16, 1);
         [enc setComputePipelineState:ctx->ssim_fwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1);
+        ENC_BUF(enc, (*loss_render), 0); ENC_BUF(enc, (*g_loss_gt), 1);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:2];
         ENC_SCALAR(enc, ssim_weight, 3); ENC_BUF(enc, g_tcache.ssim_deriv, 4); ENC_BUF(enc, loss_sum, 5);
         [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [enc setComputePipelineState:ctx->ssim_bwd_kernel_cpso];
-        ENC_BUF(enc, out_img, 0); ENC_BUF(enc, (*g_loss_gt), 1); ENC_BUF(enc, g_tcache.ssim_deriv, 2);
+        ENC_BUF(enc, (*loss_render), 0); ENC_BUF(enc, (*g_loss_gt), 1); ENC_BUF(enc, g_tcache.ssim_deriv, 2);
         [enc setBytes:loss_img_size->data() length:sizeof(*loss_img_size) atIndex:3];
         ENC_SCALAR(enc, ssim_weight, 4); ENC_SCALAR(enc, loss_inv_n, 5); ENC_BUF(enc, v_rendered, 6);
         [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
@@ -1356,6 +1375,28 @@ std::tuple<MTensor, float> msplat_train_step(
                 g_tcache.cw_grid = g_cw_grid;
             }
         }
+        // The colour correction of this step's photo (also only here).
+        const bool pp_active = g_pp_on;
+        const uint32_t pp_nodes = kPpGridW * kPpGridH * kPpGridD;
+        PpispParams pp_params = {img_width, img_height, kPpGridW, kPpGridH, kPpGridD, (uint32_t)g_pp_count, (uint32_t)g_pp_camera,
+                                 kPpRateGrid, kPpRatePhoto, kPpSmoothness, kPpFadeFrom, kPpFadeTo};
+        const NSUInteger pp_grid_offset = (NSUInteger)g_pp_camera * pp_nodes * 9 * sizeof(float);
+        const NSUInteger pp_photo_offset = (NSUInteger)g_pp_camera * 9 * sizeof(float);
+        if (pp_active) {
+            auto sized = [&](MTensor& t, std::vector<int64_t> shape) {
+                int64_t n = 1; for (auto d : shape) n *= d;
+                if (!t.defined() || t.numel() != n) t = mtensor_empty(ctx->device, shape, DType::Float32);
+            };
+            sized(g_tcache.pp_c1, {(int64_t)img_height, (int64_t)img_width, 3});
+            sized(g_tcache.pp_c2, {(int64_t)img_height, (int64_t)img_width, 3});
+            sized(g_tcache.pp_node_H, {(int64_t)(pp_nodes + 1) * 9});
+            sized(g_tcache.pp_node_dH, {(int64_t)(pp_nodes + 1) * 72});
+            sized(g_tcache.pp_node_grad, {(int64_t)pp_nodes * 10});
+            sized(g_tcache.pp_photo_grad, {10});
+            sized(g_tcache.pp_grid_grad, {(int64_t)pp_nodes * 9});
+        }
+        // Set before the block below, which captures it as it is.
+        loss_render = pp_active ? &g_tcache.pp_c2 : &out_img;
         // Production: single encoder for everything
         id<MTLCommandBuffer> command_buffer = ctx->getCommandBuffer();
         assert(command_buffer && "Failed to retrieve command buffer reference");
@@ -1365,6 +1406,12 @@ std::tuple<MTensor, float> msplat_train_step(
             if (cw_active) {
                 id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
                 [blit fillBuffer:g_tcache.cw_acc.buffer() range:NSMakeRange(0, g_tcache.cw_acc.nbytes()) value:0];
+                [blit endEncoding];
+            }
+            if (pp_active) {
+                id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
+                [blit fillBuffer:g_tcache.pp_node_grad.buffer() range:NSMakeRange(0, g_tcache.pp_node_grad.nbytes()) value:0];
+                [blit fillBuffer:g_tcache.pp_photo_grad.buffer() range:NSMakeRange(0, g_tcache.pp_photo_grad.nbytes()) value:0];
                 [blit endEncoding];
             }
 
@@ -1378,10 +1425,29 @@ std::tuple<MTensor, float> msplat_train_step(
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_rast_fwd(enc);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (pp_active) {
+                // This photo's homographies, then its render through the whole-photo set and the grid, for the loss.
+                [enc setComputePipelineState:ctx->ppisp_prepare_kernel_cpso];
+                [enc setBuffer:g_pp_grids->buffer() offset:pp_grid_offset atIndex:0];
+                [enc setBuffer:g_pp_photos->buffer() offset:pp_photo_offset atIndex:1];
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:2];
+                ENC_BUF(enc, g_tcache.pp_node_H, 3); ENC_BUF(enc, g_tcache.pp_node_dH, 4);
+                [enc dispatchThreads:MTLSizeMake(pp_nodes + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:ctx->ppisp_forward_kernel_cpso];
+                ENC_BUF(enc, out_img, 0);
+                [enc setBuffer:g_pp_grids->buffer() offset:pp_grid_offset atIndex:1];
+                [enc setBuffer:g_pp_photos->buffer() offset:pp_photo_offset atIndex:2];
+                ENC_BUF(enc, g_tcache.pp_node_H, 3);
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:4];
+                ENC_BUF(enc, g_tcache.pp_c1, 5); ENC_BUF(enc, g_tcache.pp_c2, 6); ENC_BUF(enc, gt, 7);
+                [enc dispatchThreads:MTLSizeMake(img_width, img_height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
             if (cw_active) {
                 // The photo through this camera's table, for the loss.
                 [enc setComputePipelineState:ctx->calib_warp_forward_kernel_cpso];
-                ENC_BUF(enc, gt, 0); ENC_BUF(enc, out_img, 1);
+                ENC_BUF(enc, gt, 0); ENC_BUF(enc, (*loss_render), 1);
                 [enc setBuffer:g_cw_table->buffer() offset:cw_table_offset atIndex:2];
                 [enc setBytes:&cw_params length:sizeof(cw_params) atIndex:3];
                 ENC_BUF(enc, g_tcache.cw_warped, 4);
@@ -1395,7 +1461,7 @@ std::tuple<MTensor, float> msplat_train_step(
             if (cw_active) {
                 // Fit the table: the Gauss-Newton sums from the loss gradient, then one damped step.
                 [enc setComputePipelineState:ctx->calib_warp_accumulate_kernel_cpso];
-                ENC_BUF(enc, g_tcache.cw_warped, 0); ENC_BUF(enc, out_img, 1); ENC_BUF(enc, v_rendered, 2);
+                ENC_BUF(enc, g_tcache.cw_warped, 0); ENC_BUF(enc, (*loss_render), 1); ENC_BUF(enc, v_rendered, 2);
                 [enc setBuffer:g_cw_table->buffer() offset:cw_table_offset atIndex:3];
                 [enc setBytes:&cw_params length:sizeof(cw_params) atIndex:4];
                 ENC_BUF(enc, g_tcache.cw_acc, 5);
@@ -1408,6 +1474,37 @@ std::tuple<MTensor, float> msplat_train_step(
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 g_loss_gt = &gt;
+            }
+            if (pp_active) {
+                // Back through the grid and the whole-photo set to the render, then AdaGrad on every photo's grid and
+                // whole-photo set. After the warp's fit, which reads the gradient on the corrected render.
+                [enc setComputePipelineState:ctx->ppisp_backward_kernel_cpso];
+                ENC_BUF(enc, out_img, 0); ENC_BUF(enc, g_tcache.pp_c1, 1); ENC_BUF(enc, v_rendered, 2);
+                [enc setBuffer:g_pp_grids->buffer() offset:pp_grid_offset atIndex:3];
+                [enc setBuffer:g_pp_photos->buffer() offset:pp_photo_offset atIndex:4];
+                ENC_BUF(enc, g_tcache.pp_node_H, 5);
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:6];
+                ENC_BUF(enc, g_tcache.pp_node_grad, 7); ENC_BUF(enc, g_tcache.pp_photo_grad, 8); ENC_BUF(enc, gt, 9);
+                [enc dispatchThreadgroups:MTLSizeMake((img_width + 15) / 16, (img_height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setComputePipelineState:ctx->ppisp_grid_gradient_kernel_cpso];
+                ENC_BUF(enc, g_tcache.pp_node_grad, 0); ENC_BUF(enc, g_tcache.pp_node_dH, 1);
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:2];
+                ENC_BUF(enc, g_tcache.pp_grid_grad, 3);
+                [enc dispatchThreads:MTLSizeMake(pp_nodes * 9, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                // Every photo's grid, every step: its smoothness, and this photo's image gradient.
+                [enc setComputePipelineState:ctx->ppisp_grids_update_kernel_cpso];
+                ENC_BUF(enc, (*g_pp_grids), 0); ENC_BUF(enc, (*g_pp_grid_acc), 1);
+                ENC_BUF(enc, g_tcache.pp_grid_grad, 2);
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake((NSUInteger)g_pp_count * pp_nodes * 9, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:ctx->ppisp_photo_update_kernel_cpso];
+                ENC_BUF(enc, (*g_pp_photos), 0); ENC_BUF(enc, (*g_pp_photo_acc), 1);
+                ENC_BUF(enc, g_tcache.pp_photo_grad, 2); ENC_BUF(enc, g_tcache.pp_node_dH, 3);
+                [enc setBytes:&pp_params length:sizeof(pp_params) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             encode_rast_bwd(enc);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -1438,6 +1535,12 @@ static float g_subject_scales[2] = {1, 1};
 void msplat_set_calib_warp(bool on, MTensor* table, int camera, int grid) {
     g_cw_on = on && table && table->defined();
     g_cw_table = table; g_cw_camera = camera; g_cw_grid = grid;
+}
+
+void msplat_set_ppisp(bool on, MTensor* photos, MTensor* photo_acc, MTensor* grids, MTensor* grid_acc, int camera, int count) {
+    g_pp_on = on && photos && photo_acc && grids && grid_acc && grids->defined() && count > 0;
+    g_pp_photos = photos; g_pp_photo_acc = photo_acc; g_pp_grids = grids; g_pp_grid_acc = grid_acc;
+    g_pp_camera = camera; g_pp_count = count;
 }
 
 void msplat_set_background_offset(size_t bytes) {

@@ -67,6 +67,20 @@ public class GaussianTrainer {
         msplat_trainer_load_calib_warp(handle, path)
     }
 
+    /// Saves the training photos' colour corrections (`TrainingConfig.colourCorrection`); pair it with a checkpoint.
+    /// Before the first corrected step there is nothing to save, and it succeeds.
+    @discardableResult
+    public func saveColourCorrection(to path: String) -> Bool {
+        msplat_trainer_save_colour_correction(handle, path)
+    }
+
+    /// Restores corrections saved by `saveColourCorrection`. False when the file is missing or was made for another set
+    /// of views.
+    @discardableResult
+    public func loadColourCorrection(from path: String) -> Bool {
+        msplat_trainer_load_colour_correction(handle, path)
+    }
+
     /// Render a camera view as RGB float32 pixel data.
     public func render(cameraIndex: Int, useTest: Bool = false) -> PixelData {
         let buf = msplat_trainer_render(handle, Int32(cameraIndex), useTest)

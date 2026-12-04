@@ -3762,3 +3762,480 @@ kernel void calib_warp_update_kernel(
         table[2 * k] = d.x + step.x; table[2 * k + 1] = d.y + step.y;
     }
 }
+
+// ===== Per-photo colour correction (TrainingConfig.colourCorrection) =====
+// Each training photo gets two corrections of its render before the loss compares it with the photo, both with the
+// same nine-number model: an exposure e in stops (RGB x 2^e) and four latent 2D offsets that move the chromaticities
+// of blue, red, green and neutral, which define a homography on (R, G, R+G+B) that changes chromaticity and keeps
+// R+G+B (after NVIDIA's PPISP, github.com/nv-tlabs/ppisp, "no_crf_no_vig", Apache-2.0: the model and the ZCA constants).
+// First one set for the whole photo, then a bilateral grid of sets over the photo's width, height and the corrected
+// image's brightness (Wang et al., "Bilateral Guided Radiance Field Processing", SIGGRAPH 2024). Both are fitted with
+// AdaGrad as the photo trains; the whole-photo sets are pulled so that across all photos the mean gain is 1 and the mean
+// chromaticity offsets are 0, and every grid is kept smooth every step. The correction fades out over the photo's
+// highlights: the phone's tone mapping keeps them from following its exposure, so an exposure fitted on the midtones is
+// wrong there, and view-dependent colour fitting the difference turned windows pink and blue from new angles. The splats
+// keep the scene's colours: nothing is corrected at viewing time.
+//
+// One shortcut: the homography is built per grid node (with its derivatives, by dual numbers) and the nodes'
+// homographies are blended per pixel, rather than blending the nine numbers and building one per pixel. Near the
+// identity, where the corrections stay, the two agree to second order, and a pixel costs a few multiplications.
+
+struct PpispParams {
+    uint width, height;
+    uint gw, gh, gd;                // grid nodes across the width, the height and the brightness
+    uint photos;                    // training photos
+    uint camera;                    // this step's photo
+    float lr_grid, lr_photo;        // AdaGrad rates
+    float tv;                       // the grids' smoothness weight
+    float fade_lo, fade_hi;         // the correction fades out between these brightnesses of the photo (fade_hi 0: never)
+};
+
+// How much of the correction a pixel skips: 0 in the photo's midtones, 1 in its highlights.
+inline float pp_fade(constant PpispParams& P, constant uchar* photo, uint o) {
+    if (P.fade_hi <= 0.0f) return 0.0f;
+    const float y = (0.299f * float(photo[o]) + 0.587f * float(photo[o + 1]) + 0.114f * float(photo[o + 2])) / 255.0f;
+    return smoothstep(P.fade_lo, P.fade_hi, y);
+}
+
+constant constexpr uint PP_MAX_GD = 8;
+constant constexpr uint PP_MAX_NODES = 16 * 16 * 8;
+constant constexpr float PP_LN2 = 0.6931471805599453f;
+
+// The ZCA matrices that map each latent pair to a chromaticity offset: blue, red, green, neutral.
+constant float PP_ZCA[4][4] = {
+    {0.0480542f, -0.0043631f, -0.0043631f, 0.0481283f},
+    {0.0580570f, -0.0179872f, -0.0179872f, 0.0431061f},
+    {0.0433336f, -0.0180537f, -0.0180537f, 0.0580500f},
+    {0.0128369f, -0.0034654f, -0.0034654f, 0.0128158f},
+};
+
+// --- Dual numbers over the eight latents, for the homography's derivatives ---
+
+struct D8 { float v; float d[8]; };
+inline D8 d8c(float x) { D8 r; r.v = x; for (int i = 0; i < 8; i++) r.d[i] = 0.0f; return r; }
+inline D8 operator+(D8 a, D8 b) { D8 r; r.v = a.v + b.v; for (int i = 0; i < 8; i++) r.d[i] = a.d[i] + b.d[i]; return r; }
+inline D8 operator-(D8 a, D8 b) { D8 r; r.v = a.v - b.v; for (int i = 0; i < 8; i++) r.d[i] = a.d[i] - b.d[i]; return r; }
+inline D8 operator*(D8 a, D8 b) { D8 r; r.v = a.v * b.v; for (int i = 0; i < 8; i++) r.d[i] = a.d[i] * b.v + a.v * b.d[i]; return r; }
+inline D8 operator*(D8 a, float s) { D8 r; r.v = a.v * s; for (int i = 0; i < 8; i++) r.d[i] = a.d[i] * s; return r; }
+inline D8 operator/(D8 a, D8 b) {
+    D8 r; const float inv = 1.0f / b.v; r.v = a.v * inv;
+    for (int i = 0; i < 8; i++) r.d[i] = (a.d[i] - r.v * b.d[i]) * inv;
+    return r;
+}
+struct D8x3 { D8 x, y, z; };
+inline D8x3 d8cross(D8x3 a, D8x3 b) {
+    D8x3 r; r.x = a.y * b.z - a.z * b.y; r.y = a.z * b.x - a.x * b.z; r.z = a.x * b.y - a.y * b.x; return r;
+}
+
+// The homography of one set's latents (normalised so its last entry is 1), and its derivatives by the latents:
+// H[9] row by row, dH[9 x 8].
+inline void pp_homography(thread const float* latent, thread float* H, thread float* dH) {
+    D8 l[8];
+    for (int k = 0; k < 8; k++) { l[k] = d8c(latent[k]); l[k].d[k] = 1.0f; }
+    D8 off[4][2];
+    for (int p = 0; p < 4; p++) {
+        off[p][0] = l[2 * p] * PP_ZCA[p][0] + l[2 * p + 1] * PP_ZCA[p][1];
+        off[p][1] = l[2 * p] * PP_ZCA[p][2] + l[2 * p + 1] * PP_ZCA[p][3];
+    }
+    // Targets in (R, G, I): blue (0,0,1), red (1,0,1), green (0,1,1), neutral (1/3,1/3,1), plus their offsets.
+    const D8 one = d8c(1.0f);
+    D8 T[3][3];   // columns: blue, red, green
+    T[0][0] = off[0][0];            T[1][0] = off[0][1];            T[2][0] = one;
+    T[0][1] = one + off[1][0];      T[1][1] = off[1][1];            T[2][1] = one;
+    T[0][2] = off[2][0];            T[1][2] = one + off[2][1];      T[2][2] = one;
+    const D8 nx = d8c(1.0f / 3.0f) + off[3][0], ny = d8c(1.0f / 3.0f) + off[3][1], nz = one;
+    // M = [n]x T, the cross-product matrix of the neutral target times T.
+    D8 M[3][3];
+    for (int j = 0; j < 3; j++) {
+        M[0][j] = ny * T[2][j] - nz * T[1][j];
+        M[1][j] = nz * T[0][j] - nx * T[2][j];
+        M[2][j] = nx * T[1][j] - ny * T[0][j];
+    }
+    const D8x3 m0 = {M[0][0], M[0][1], M[0][2]}, m1 = {M[1][0], M[1][1], M[1][2]}, m2 = {M[2][0], M[2][1], M[2][2]};
+    D8x3 lam = d8cross(m0, m1);
+    if (lam.x.v * lam.x.v + lam.y.v * lam.y.v + lam.z.v * lam.z.v < 1e-20f) lam = d8cross(m0, m2);
+    if (lam.x.v * lam.x.v + lam.y.v * lam.y.v + lam.z.v * lam.z.v < 1e-20f) lam = d8cross(m1, m2);
+    const D8 lv[3] = {lam.x, lam.y, lam.z};
+    // H = T diag(lambda) S^-1, with S^-1 = [[-1,-1,1],[1,0,0],[0,1,0]].
+    D8 Hd[3][3];
+    for (int i = 0; i < 3; i++) {
+        const D8 a = T[i][0] * lv[0], b = T[i][1] * lv[1], c = T[i][2] * lv[2];
+        Hd[i][0] = b - a;
+        Hd[i][1] = c - a;
+        Hd[i][2] = a;
+    }
+    if (fabs(Hd[2][2].v) > 1e-20f) {
+        const D8 n = Hd[2][2];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Hd[i][j] = Hd[i][j] / n;
+    }
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
+        H[i * 3 + j] = Hd[i][j].v;
+        for (int k = 0; k < 8; k++) dH[(i * 3 + j) * 8 + k] = Hd[i][j].d[k];
+    }
+}
+
+// One set applied to a colour: x = 2^e c, I = R+G+B of x, v = H (x.r, x.g, I), out = (v.x I/z, v.y I/z, I - ...),
+// z = max(v.z, 1e-4 |I| + 1e-8).
+inline float3 pp_apply(float s, thread const float* H, float3 c) {
+    const float3 x = s * c;
+    const float I = x.x + x.y + x.z;
+    const float3 u = float3(x.x, x.y, I);
+    const float3 v = float3(dot(float3(H[0], H[1], H[2]), u), dot(float3(H[3], H[4], H[5]), u), dot(float3(H[6], H[7], H[8]), u));
+    const float z = max(v.z, 1e-4f * fabs(I) + 1e-8f);
+    const float a = I / z;
+    return float3(v.x * a, v.y * a, I - (v.x + v.y) * a);
+}
+
+// Its backward: from the gradient on the output, the gradients on 2^e (s), on H and on the input colour.
+inline float3 pp_apply_backward(float s, thread const float* H, float3 c, float3 g, thread float& ds, thread float* dH) {
+    const float3 x = s * c;
+    const float I = x.x + x.y + x.z;
+    const float3 u = float3(x.x, x.y, I);
+    const float3 v = float3(dot(float3(H[0], H[1], H[2]), u), dot(float3(H[3], H[4], H[5]), u), dot(float3(H[6], H[7], H[8]), u));
+    const float floor_z = 1e-4f * fabs(I) + 1e-8f;
+    const bool z_is_v = v.z >= floor_z;
+    const float z = z_is_v ? v.z : floor_z;
+    const float a = I / z;
+    const float gvx = a * (g.x - g.z), gvy = a * (g.y - g.z);
+    const float ga = v.x * (g.x - g.z) + v.y * (g.y - g.z);
+    float gI = g.z + ga / z;
+    const float gz = -ga * I / (z * z);
+    float gvz = 0.0f;
+    if (z_is_v) gvz = gz; else gI += gz * 1e-4f * sign(I);
+    const float3 gv = float3(gvx, gvy, gvz);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) dH[i * 3 + j] = gv[i] * u[j];
+    const float3 gu = float3(H[0] * gv.x + H[3] * gv.y + H[6] * gv.z,
+                             H[1] * gv.x + H[4] * gv.y + H[7] * gv.z,
+                             H[2] * gv.x + H[5] * gv.y + H[8] * gv.z);
+    gI += gu.z;
+    const float3 gx = float3(gu.x + gI, gu.y + gI, gI);
+    ds = dot(gx, c);
+    return gx * s;
+}
+
+inline float pp_luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+
+// A pixel's place in the grid (align corners): the lower node, the upper one (capped at the last) and the fraction.
+inline void pp_cell(constant PpispParams& P, uint px, uint py, float lum, thread uint3& lo, thread uint3& hi, thread float3& f) {
+    const float3 g = float3(float(px) / float(max(P.width - 1, 1u)) * float(P.gw - 1),
+                            float(py) / float(max(P.height - 1, 1u)) * float(P.gh - 1),
+                            clamp(lum, 0.0f, 1.0f) * float(P.gd - 1));
+    const float3 top = float3(float(P.gw - 1), float(P.gh - 1), float(P.gd - 1));
+    const float3 l = min(floor(g), top);
+    lo = uint3(l);
+    hi = uint3(min(l + 1.0f, top));
+    f = g - l;
+}
+
+inline uint pp_node(constant PpispParams& P, uint x, uint y, uint z) { return (z * P.gh + y) * P.gw + x; }
+
+// Each step, for this photo: every grid node's homography and its derivatives, and the whole photo's (last slot).
+kernel void ppisp_prepare_kernel(
+    constant float* grid [[buffer(0)]],          // this photo's grid: nodes x 9 (e, then the eight latents)
+    constant float* photo [[buffer(1)]],         // this photo's whole-photo set: 9
+    constant PpispParams& P [[buffer(2)]],
+    device float* node_H [[buffer(3)]],          // (nodes + 1) x 9
+    device float* node_dH [[buffer(4)]],         // (nodes + 1) x 72
+    uint i [[thread_position_in_grid]]
+) {
+    const uint nodes = P.gw * P.gh * P.gd;
+    if (i > nodes) return;
+    constant float* set = i < nodes ? grid + i * 9 : photo;
+    float latent[8], H[9], dH[72];
+    for (int k = 0; k < 8; k++) latent[k] = set[1 + k];
+    pp_homography(latent, H, dH);
+    for (int k = 0; k < 9; k++) node_H[i * 9 + k] = H[k];
+    for (int k = 0; k < 72; k++) node_dH[i * 72 + k] = dH[k];
+}
+
+// The whole-photo set, then the grid, applied to the render.
+kernel void ppisp_forward_kernel(
+    constant float* rendered [[buffer(0)]],
+    constant float* grid [[buffer(1)]],
+    constant float* photo [[buffer(2)]],
+    constant float* node_H [[buffer(3)]],
+    constant PpispParams& P [[buffer(4)]],
+    device float* after_photo [[buffer(5)]],
+    device float* corrected [[buffer(6)]],
+    constant uchar* photo_px [[buffer(7)]],     // the photo (H, W, 3), for the fade
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= P.width || gid.y >= P.height) return;
+    const uint o = (gid.y * P.width + gid.x) * 3;
+    const uint nodes = P.gw * P.gh * P.gd;
+    float Hp[9];
+    for (int k = 0; k < 9; k++) Hp[k] = node_H[nodes * 9 + k];
+    const float3 c1 = pp_apply(exp2(photo[0]), Hp, float3(rendered[o], rendered[o + 1], rendered[o + 2]));
+    uint3 lo, hi; float3 f;
+    pp_cell(P, gid.x, gid.y, pp_luma(c1), lo, hi, f);
+    float e = 0.0f, H[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint k = 0; k < 8; k++) {
+        const uint n = pp_node(P, (k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z);
+        const float w = ((k & 1) ? f.x : 1.0f - f.x) * ((k & 2) ? f.y : 1.0f - f.y) * ((k & 4) ? f.z : 1.0f - f.z);
+        e += w * grid[n * 9];
+        for (int j = 0; j < 9; j++) H[j] += w * node_H[n * 9 + j];
+    }
+    float3 c2 = pp_apply(exp2(e), H, c1);
+    if (!all(isfinite(c2))) c2 = float3(0.5f);
+    c2 = mix(c2, float3(rendered[o], rendered[o + 1], rendered[o + 2]), pp_fade(P, photo_px, o));
+    after_photo[o] = c1.x; after_photo[o + 1] = c1.y; after_photo[o + 2] = c1.z;
+    corrected[o] = c2.x; corrected[o + 1] = c2.y; corrected[o + 2] = c2.z;
+}
+
+// Back through the grid and the whole-photo set, per pixel: the gradient on each grid node's exposure and homography
+// (summed per 16x16 tile, by SIMD group first, then added to the photo's sums), on the whole-photo exposure and
+// homography, and on the render (written over the loss gradient). The brightness that picks the grid nodes is
+// differentiated too.
+kernel void ppisp_backward_kernel(
+    constant float* rendered [[buffer(0)]],
+    constant float* after_photo [[buffer(1)]],
+    device float* v_rendered [[buffer(2)]],
+    constant float* grid [[buffer(3)]],
+    constant float* photo [[buffer(4)]],
+    constant float* node_H [[buffer(5)]],
+    constant PpispParams& P [[buffer(6)]],
+    device atomic_float* node_grad [[buffer(7)]],    // nodes x 10: exposure, then H
+    device atomic_float* photo_grad [[buffer(8)]],   // 10
+    constant uchar* photo_px [[buffer(9)]],          // the photo (H, W, 3), for the fade
+    uint2 gid [[thread_position_in_grid]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint N = 9 * PP_MAX_GD * 10;            // per tile: 3 x 3 nodes across, every brightness, 10 numbers
+    threadgroup float partial[8][N];
+    threadgroup float photo_partial[8][10];
+    const uint n_used = 9 * P.gd * 10;
+    for (uint i = lane; i < n_used; i += 32) partial[simd][i] = 0.0f;
+    const uint nodes = P.gw * P.gh * P.gd;
+    // The tile's first pixel's lower node: the tile reaches at most two more across, the same at any brightness.
+    uint3 base, base_hi; float3 base_f;
+    pp_cell(P, tgid.x * 16, tgid.y * 16, 0.0f, base, base_hi, base_f);
+
+    const bool inside = gid.x < P.width && gid.y < P.height;
+    float g_node[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    float g_photo[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint3 lo = base, hi = base; float3 f = 0;
+    if (inside) {
+        const uint o = (gid.y * P.width + gid.x) * 3;
+        const float3 c0 = float3(rendered[o], rendered[o + 1], rendered[o + 2]);
+        const float3 c1 = float3(after_photo[o], after_photo[o + 1], after_photo[o + 2]);
+        const float3 g2 = float3(v_rendered[o], v_rendered[o + 1], v_rendered[o + 2]);
+        const float lum = pp_luma(c1);
+        pp_cell(P, gid.x, gid.y, lum, lo, hi, f);
+        float e = 0.0f, H[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, de_dz = 0.0f, dH_dz[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+        float w[8];
+        uint nk[8];
+        for (uint k = 0; k < 8; k++) {
+            nk[k] = pp_node(P, (k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z);
+            const float wxy = ((k & 1) ? f.x : 1.0f - f.x) * ((k & 2) ? f.y : 1.0f - f.y);
+            w[k] = wxy * ((k & 4) ? f.z : 1.0f - f.z);
+            const float dw = (k & 4) ? wxy : -wxy;          // by the brightness coordinate
+            const float ek = grid[nk[k] * 9];
+            e += w[k] * ek; de_dz += dw * ek;
+            for (int j = 0; j < 9; j++) { const float h = node_H[nk[k] * 9 + j]; H[j] += w[k] * h; dH_dz[j] += dw * h; }
+        }
+        const float s = exp2(e);
+        float ds = 0.0f, dH[9];
+        const float fade = pp_fade(P, photo_px, o);
+        const float3 g2c = all(isfinite(g2)) ? g2 : float3(0.0f);
+        float3 g1 = pp_apply_backward(s, H, c1, g2c * (1.0f - fade), ds, dH);
+        const float de = ds * s * PP_LN2;
+        // Through the brightness that picks the nodes, where it is not clamped.
+        if (lum >= 0.0f && lum <= 1.0f) {
+            float dz = de * de_dz;
+            for (int j = 0; j < 9; j++) dz += dH[j] * dH_dz[j];
+            g1 += dz * float(P.gd - 1) * float3(0.299f, 0.587f, 0.114f);
+        }
+        g_node[0] = de;
+        for (int j = 0; j < 9; j++) g_node[1 + j] = dH[j];
+        // Back through the whole-photo set.
+        float Hp[9];
+        for (int k = 0; k < 9; k++) Hp[k] = node_H[nodes * 9 + k];
+        const float sp = exp2(photo[0]);
+        float dsp = 0.0f, dHp[9];
+        float3 g0 = pp_apply_backward(sp, Hp, c0, g1, dsp, dHp);
+        g0 += g2c * fade;
+        if (!all(isfinite(g0))) g0 = float3(0.0f);
+        g_photo[0] = dsp * sp * PP_LN2;
+        for (int j = 0; j < 9; j++) g_photo[1 + j] = dHp[j];
+        v_rendered[o] = g0.x; v_rendered[o + 1] = g0.y; v_rendered[o + 2] = g0.z;
+    }
+    // The whole-photo sums: SIMD group, threadgroup, then once per tile.
+    for (int j = 0; j < 10; j++) {
+        const float t = simd_sum(g_photo[j]);
+        if (lane == 0) photo_partial[simd][j] = t;
+    }
+    // The grid sums, per node the tile reaches: lanes' weights on the 3 x 3 nodes across and each brightness level.
+    const uint lx = lo.x - base.x, ly = lo.y - base.y;
+    const bool near = !inside || (lx <= 1 && ly <= 1);
+    if (!near) {
+        // A very small image, whose tiles reach farther across the grid: straight to the photo's sums.
+        for (uint k = 0; k < 8; k++) {
+            const uint n = pp_node(P, (k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z);
+            const float wk = ((k & 1) ? f.x : 1.0f - f.x) * ((k & 2) ? f.y : 1.0f - f.y) * ((k & 4) ? f.z : 1.0f - f.z);
+            for (int j = 0; j < 10; j++) atomic_fetch_add_explicit(node_grad + n * 10 + j, wk * g_node[j], memory_order_relaxed);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float wx[3], wy[3];
+    const bool use = inside && near;
+    for (uint i = 0; i < 3; i++) {
+        // The upper node can be the lower one at the last node: its weight then adds to the same place.
+        wx[i] = 0.0f; wy[i] = 0.0f;
+        if (use) {
+            if (i == lx) wx[i] += 1.0f - f.x;
+            if (i == lx + (hi.x - lo.x)) wx[i] += f.x;
+            if (i == ly) wy[i] += 1.0f - f.y;
+            if (i == ly + (hi.y - lo.y)) wy[i] += f.y;
+        }
+    }
+    for (uint z = 0; z < P.gd; z++) {
+        float wz = 0.0f;
+        if (use) { if (z == lo.z) wz += 1.0f - f.z; if (z == hi.z) wz += f.z; }
+        if (!simd_any(wz != 0.0f)) continue;
+        for (uint iy = 0; iy < 3; iy++) {
+            for (uint ix = 0; ix < 3; ix++) {
+                const float wk = wx[ix] * wy[iy] * wz;
+                if (!simd_any(wk != 0.0f)) continue;
+                const uint slot = ((z * 3 + iy) * 3 + ix) * 10;
+                for (int j = 0; j < 10; j++) {
+                    const float t = simd_sum(wk * g_node[j]);
+                    if (lane == 0) partial[simd][slot + j] = t;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n_used; i += 256) {
+        float value = 0.0f;
+        for (uint g = 0; g < 8; g++) value += partial[g][i];
+        if (value == 0.0f) continue;
+        const uint j = i % 10, cell = i / 10;
+        const uint x = base.x + cell % 3, y = base.y + (cell / 3) % 3, z = cell / 9;
+        if (x >= P.gw || y >= P.gh) continue;
+        atomic_fetch_add_explicit(node_grad + pp_node(P, x, y, z) * 10 + j, value, memory_order_relaxed);
+    }
+    if (tid < 10) {
+        float value = 0.0f;
+        for (uint g = 0; g < 8; g++) value += photo_partial[g][tid];
+        if (value != 0.0f) atomic_fetch_add_explicit(photo_grad + tid, value, memory_order_relaxed);
+    }
+}
+
+// This photo's grid gradient from the image, per raw number: the exposure's as summed, the latents' through each
+// node's homography derivatives.
+kernel void ppisp_grid_gradient_kernel(
+    constant float* node_grad [[buffer(0)]],
+    constant float* node_dH [[buffer(1)]],
+    constant PpispParams& P [[buffer(2)]],
+    device float* grid_grad [[buffer(3)]],      // nodes x 9
+    uint i [[thread_position_in_grid]]
+) {
+    const uint nodes = P.gw * P.gh * P.gd;
+    if (i >= nodes * 9) return;
+    const uint n = i / 9, k = i % 9;
+    float g;
+    if (k == 0) {
+        g = node_grad[n * 10];
+    } else {
+        g = 0.0f;
+        for (int j = 0; j < 9; j++) g += node_grad[n * 10 + 1 + j] * node_dH[n * 72 + j * 8 + (k - 1)];
+    }
+    grid_grad[i] = isfinite(g) ? g : 0.0f;
+}
+
+// AdaGrad on every photo's grid, every step, as the method has it: each value's smoothness gradient along the width,
+// the height and the brightness (s = tv / (6 x photos), divided along each axis by its number of neighbour pairs),
+// plus this photo's image gradient for its own grid. Neighbours are read as they are, some already stepped.
+kernel void ppisp_grids_update_kernel(
+    device float* grids [[buffer(0)]],          // photos x nodes x 9
+    device float* grids_acc [[buffer(1)]],
+    constant float* grid_grad [[buffer(2)]],    // this photo's image gradient: nodes x 9
+    constant PpispParams& P [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    const uint nodes = P.gw * P.gh * P.gd, per = nodes * 9;
+    if (i >= P.photos * per) return;
+    const uint photo = i / per, local = i % per, n = local / 9;
+    const uint x = n % P.gw, y = (n / P.gw) % P.gh, z = n / (P.gw * P.gh);
+    const float s = P.tv / (6.0f * float(P.photos));
+    const float sx = s / float(P.gd * P.gh * (P.gw - 1)), sy = s / float(P.gd * (P.gh - 1) * P.gw);
+    const float sz = s / float((P.gd - 1) * P.gh * P.gw);
+    const float v = grids[i];
+    float g = photo == P.camera ? grid_grad[local] : 0.0f;
+    if (x > 0)        g += (v - grids[i - 9]) * sx;
+    if (x + 1 < P.gw) g += (v - grids[i + 9]) * sx;
+    if (y > 0)        g += (v - grids[i - 9 * P.gw]) * sy;
+    if (y + 1 < P.gh) g += (v - grids[i + 9 * P.gw]) * sy;
+    if (z > 0)        g += (v - grids[i - 9 * P.gw * P.gh]) * sz;
+    if (z + 1 < P.gd) g += (v - grids[i + 9 * P.gw * P.gh]) * sz;
+    if (!isfinite(g) || g == 0.0f) return;
+    const float a = grids_acc[i] + g * g;
+    grids_acc[i] = a;
+    grids[i] = v - P.lr_grid * g / (sqrt(a) + 1e-15f);
+}
+
+inline float pp_smooth_l1_grad(float x, float beta) { return fabs(x) < beta ? x / beta : sign(x); }
+
+// AdaGrad on every photo's whole-photo set, in one threadgroup: the pulls across all photos (the mean gain toward 1,
+// the mean chromaticity offsets toward 0, both smooth L1 as in PPISP), plus this photo's own gradient through its
+// homography's derivatives.
+kernel void ppisp_photo_update_kernel(
+    device float* photo [[buffer(0)]],          // photos x 9
+    device float* photo_acc [[buffer(1)]],
+    constant float* photo_grad [[buffer(2)]],   // 10: this photo's exposure, then H
+    constant float* node_dH [[buffer(3)]],      // (nodes + 1) x 72: the whole-photo slot is the last
+    constant PpispParams& P [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tcount [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float partial[32][9];
+    threadgroup float total[9];
+    // The mean gain and the mean of each of the eight chromaticity offsets.
+    float s[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint i = tid; i < P.photos; i += tcount) {
+        const device float* p = photo + i * 9;
+        s[0] += exp2(p[0]);
+        for (int k = 0; k < 4; k++) {
+            s[1 + 2 * k] += PP_ZCA[k][0] * p[1 + 2 * k] + PP_ZCA[k][1] * p[2 + 2 * k];
+            s[2 + 2 * k] += PP_ZCA[k][2] * p[1 + 2 * k] + PP_ZCA[k][3] * p[2 + 2 * k];
+        }
+    }
+    for (int k = 0; k < 9; k++) { const float t = simd_sum(s[k]); if (lane == 0) partial[simd][k] = t; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 9) {
+        float t = 0.0f;
+        for (uint g = 0; g < (tcount + 31) / 32; g++) t += partial[g][tid];
+        total[tid] = t / float(P.photos);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mean_gain = total[0];
+    const float exposure_pull = pp_smooth_l1_grad(log2(mean_gain), 0.1f) / (float(P.photos) * mean_gain);
+    float offset_pull[8];
+    for (int k = 0; k < 8; k++) offset_pull[k] = pp_smooth_l1_grad(total[1 + k], 0.005f) / (8.0f * float(P.photos));
+    const uint nodes = P.gw * P.gh * P.gd;
+    for (uint i = tid; i < P.photos * 9; i += tcount) {
+        const uint photo_index = i / 9, k = i % 9;
+        device float* p = photo + photo_index * 9;
+        float g;
+        if (k == 0) {
+            g = exposure_pull * exp2(p[0]);
+            if (photo_index == P.camera) g += photo_grad[0];
+        } else {
+            // Latent k-1 is component (k-1)%2 of point (k-1)/2; its offsets are Z times the latent pair.
+            const uint point = (k - 1) / 2, comp = (k - 1) % 2;
+            g = offset_pull[point * 2] * PP_ZCA[point][comp] + offset_pull[point * 2 + 1] * PP_ZCA[point][2 + comp];
+            if (photo_index == P.camera) {
+                for (int j = 0; j < 9; j++) g += photo_grad[1 + j] * node_dH[nodes * 72 + j * 8 + (k - 1)];
+            }
+        }
+        if (!isfinite(g)) g = 0.0f;
+        const float a = photo_acc[i] + g * g;
+        photo_acc[i] = a;
+        p[k] -= P.lr_photo * g / (sqrt(a) + 1e-15f);
+    }
+}

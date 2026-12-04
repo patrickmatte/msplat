@@ -55,6 +55,8 @@ typedef struct {
     int poseStartStep;
     /// Warp each training photo through its own fitted table, so its small calibration errors stop blurring the scene.
     bool calibWarp;
+    /// Correct each training photo's render for its exposure and colour, fitted while training.
+    bool colourCorrection;
     /// Densification rounds delete splats fainter than this.
     float cullOpacity;
     /// Learning rates of the positions (from, to at the last step: exponential decay), rotations and base colours.
@@ -94,6 +96,7 @@ static inline MsplatConfig msplat_default_config(void) {
     c.poseLearningRate = 0.0005f;
     c.poseStartStep = 500;
     c.calibWarp = false;
+    c.colourCorrection = false;
     c.cullOpacity = 0.1f;
     c.meansLearningRate = 0.00016f; c.meansLearningRateFinal = 0.0000016f;
     c.quatsLearningRate = 0.001f; c.featuresDcLearningRate = 0.0025f;
@@ -156,6 +159,8 @@ bool msplat_trainer_save_poses(MsplatTrainer t, const char* path);
 bool msplat_trainer_load_poses(MsplatTrainer t, const char* path);
 bool msplat_trainer_save_calib_warp(MsplatTrainer t, const char* path);
 bool msplat_trainer_load_calib_warp(MsplatTrainer t, const char* path);
+bool msplat_trainer_save_colour_correction(MsplatTrainer t, const char* path);
+bool msplat_trainer_load_colour_correction(MsplatTrainer t, const char* path);
 MsplatPixelBuffer msplat_trainer_render(MsplatTrainer t, int cameraIndex, bool useTest);
 MsplatPixelBuffer msplat_trainer_render_pose(MsplatTrainer t, const float camToWorld[16], int refCameraIndex);
 

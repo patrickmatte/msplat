@@ -304,6 +304,12 @@ static void logFootprint(int step, int splats, int capacity) {
 // build (+1.3 GB), where a run reached 3357 MB of the 3376 MB limit and was killed by the first preview render; with 650
 // the guard below stopped a 1.5M-limit run at 1.2M splats with 900 MB still free at its peak.
 static constexpr int64_t kBytesPerExtraPixel = 470;
+// The colour correction keeps two more colour images a pixel (the render after each of its two steps).
+static constexpr int64_t kColourCorrectionBytesPerPixel = 24;
+
+int64_t Model::bytesPerExtraPixel() const {
+    return kBytesPerExtraPixel + (colourCorrection ? kColourCorrectionBytesPerPixel : 0);
+}
 
 void Model::afterTrain(int step){
     if (!radii.defined()) return;
@@ -313,7 +319,7 @@ void Model::afterTrain(int step){
         const int now = getDownscaleFactor(step), next = getDownscaleFactor(step + 1);
         if (next < now && fullPixels > 0) {
             const int64_t extraPixels = fullPixels / ((int64_t)next * next) - fullPixels / ((int64_t)now * now);
-            const int64_t needed = extraPixels * kBytesPerExtraPixel + 150LL * 1024 * 1024;
+            const int64_t needed = extraPixels * bytesPerExtraPixel() + 150LL * 1024 * 1024;
             const int64_t available = availableMemory(step, num_active, 14 + featuresRest_buf.stride0(), (int64_t)lastWidth * lastHeight);
             if (available < needed) {
                 holdDownscale = now;
@@ -334,7 +340,7 @@ void Model::afterTrain(int step){
         // Training will still step up to larger images (and a preview render needs room too): keep what that takes
         // free. Blocked growth does not end densification: rounds that fit in the buffers already allocated still run.
         const int64_t currentPixels = (int64_t)lastWidth * lastHeight;
-        const int64_t resolutionReserve = std::max<int64_t>(fullPixels - currentPixels, 0) * kBytesPerExtraPixel + fullPixels * 50;
+        const int64_t resolutionReserve = std::max<int64_t>(fullPixels - currentPixels, 0) * bytesPerExtraPixel() + fullPixels * 50;
         if (doDensification && !memoryStopped && availableMemory(step, num_active, 14 + featuresRest_buf.stride0(), currentPixels) < 250LL * 1024 * 1024 + resolutionReserve) {
             memoryStopped = true;
             fprintf(stderr, "[mem] the splat buffers stop growing at %d splats: %lld MB available, %lld MB kept for larger images\n", num_active,
@@ -807,6 +813,16 @@ void Model::fullIteration(Camera& cam, int step, MTensor &gt, float ssimWeight){
     if (warpThis && !calibTable.defined())
         calibTable = gpu_zeros({(int64_t)numCameras * kCalibGrid * kCalibGrid * 2}, DType::Float32);
     msplat_set_calib_warp(warpThis, &calibTable, warpCamera, kCalibGrid);
+    // Each training photo's render corrected for the photo's exposure and colour before the loss, from the first step.
+    const bool correctThis = colourCorrection && warpCamera >= 0 && warpCamera < numCameras;
+    if (correctThis && !ppGrids.defined()) {
+        const int64_t nodes = (int64_t)kPpGridW * kPpGridH * kPpGridD;
+        ppPhotos = gpu_zeros({(int64_t)numCameras * 9}, DType::Float32);
+        ppPhotoAcc = gpu_zeros({(int64_t)numCameras * 9}, DType::Float32);
+        ppGrids = gpu_zeros({(int64_t)numCameras * nodes * 9}, DType::Float32);
+        ppGridAcc = gpu_zeros({(int64_t)numCameras * nodes * 9}, DType::Float32);
+    }
+    msplat_set_ppisp(correctThis, &ppPhotos, &ppPhotoAcc, &ppGrids, &ppGridAcc, warpCamera, numCameras);
 
     auto [r, loss] = msplat_train_step(
         numPoints, means, scales, 1.0f,
@@ -823,6 +839,7 @@ void Model::fullIteration(Camera& cam, int step, MTensor &gt, float ssimWeight){
     msplat_set_background_offset(0);
     msplat_request_pose_gradient(false, s.cam_pos);
     msplat_set_calib_warp(false, nullptr, 0, kCalibGrid);
+    msplat_set_ppisp(false, nullptr, nullptr, nullptr, nullptr, 0, 0);
 
     radii = r;
 }

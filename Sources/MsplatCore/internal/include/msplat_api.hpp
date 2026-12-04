@@ -39,6 +39,7 @@ struct Config {
     float poseLearningRate = 0.0005f;     // radians / scene units per update (Adam)
     int poseStartStep = 500;              // pose updates begin once the splats are roughly in place
     bool calibWarp = false;               // warp each training photo through its own fitted 9x9 table of offsets
+    bool colourCorrection = false;        // correct each training photo's render for its exposure and colour
     float cullOpacity = 0.1f;             // densification rounds delete splats fainter than this
     float meansLearningRate = 0.00016f, meansLearningRateFinal = 0.0000016f;   // exponential decay over the run
     float quatsLearningRate = 0.001f, featuresDcLearningRate = 0.0025f;
@@ -153,6 +154,10 @@ public:
     /// has started writes nothing and succeeds; load fails when the view count or grid differs.
     bool saveCalibWarp(const std::string& path) const;
     bool loadCalibWarp(const std::string& path);
+    /// Saves / restores the training photos' colour corrections (with their optimiser sums), next to a checkpoint.
+    /// Saving before the first corrected step writes nothing and succeeds; load fails when the view count differs.
+    bool saveColourCorrection(const std::string& path) const;
+    bool loadColourCorrection(const std::string& path);
     /// Like `evaluate`, after `steps` pose-only updates of each held-out camera. Disturbs the optimiser state.
     EvalMetrics evaluateAligned(int steps, float learningRate);
 
