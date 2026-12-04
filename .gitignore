@@ -32,11 +32,9 @@ swift/Sources/Msplat/Resources/
 # Spec (internal)
 SPEC.md
 
-# Datasets (keep garden for CI, ignore others)
-datasets/*/
-!datasets/mipnerf360/
-datasets/mipnerf360/*/
-!datasets/mipnerf360/garden/
+# Datasets: none in the repository, so a checkout of the Swift package needs no git LFS. The tests and examples read
+# the garden scene of mip-NeRF 360 from datasets/mipnerf360/garden.
+datasets/
 
 # Training outputs
 *.splat
